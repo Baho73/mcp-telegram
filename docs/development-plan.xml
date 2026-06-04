@@ -270,6 +270,17 @@
         <on-fail>Roll back client command to the prior one-line ssh form; daemon can be stopped with systemctl; investigate via the now-visible journal.</on-fail>
       </checkpoint>
     </Phase-3>
+
+    <Phase-4 name="Hardening" status="pending">
+      <goal>Post-deploy hardening: document the shared-daemon deployment and tighten client-mode credentials. AFK-appropriate — reversible steps act, contract-affecting steps escalate.</goal>
+      <step-1 module="M-SERVE" status="pending" verification="V-M-SERVE">Write docs/guides/shared-daemon.md: serve mode, systemd unit + EnvironmentFile, client config, observability, rollback. Docs-only, reversible.</step-1>
+      <step-2 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Make TELEGRAM_API_ID/HASH optional when the process runs as a client (the daemon holds the lock); require them only on the owner path. Update the M-DISPATCH MODULE_CONTRACT and add a selectMode test. NOTE: changes a public contract — one-way per the AFK matrix, escalate before acting.</step-2>
+      <checkpoint>
+        <condition-1>npm test green, grace lint 0, tsc clean.</condition-1>
+        <condition-2>docs/guides/shared-daemon.md present and accurate to the deployed setup.</condition-2>
+        <on-fail>Roll back the offending step on the afk branch only; journal; continue or defer.</on-fail>
+      </checkpoint>
+    </Phase-4>
   </ImplementationOrder>
 
   <ExecutionPolicy>
