@@ -121,7 +121,10 @@
         <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
         <errors><error code="SOCKET_LISTEN_FAILED" /></errors>
       </contract>
-      <interface><export-runMaster PURPOSE="Run the owner+stdio process" /></interface>
+      <interface>
+        <export-runMaster PURPOSE="Run the owner+stdio process" />
+        <export-startOwner PURPOSE="Bootstrap the connection owner (socket + auto-connect + graceful shutdown); shared by master and serve" />
+      </interface>
       <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO</depends>
       <target><source>src/master.ts</source><tests>src/__tests__/ipc-master.test.ts</tests></target>
       <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_HANDLE_CLIENT</critical-block></observability>
@@ -147,7 +150,7 @@
       <notes><note-1>This IS the ssh-stdio to IPC bridge that makes socat unnecessary.</note-1></notes>
     </M-CLIENT>
 
-    <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" LAYER="2" ORDER="3" STATUS="planned">
+    <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" LAYER="2" ORDER="3" STATUS="implemented">
       <contract>
         <purpose>Persistent daemon: acquire the lock, connect the single TelegramService, build the tool registry, listen on daemon.sock and dispatch IPC for many concurrent clients, with NO StdioServerTransport and NO stdin-exit; logs to stderr/journald and runs until SIGTERM.</purpose>
         <inputs><param name="apiId" type="number" /><param name="apiHash" type="string" /><param name="version" type="string" /><param name="env.TELEGRAM_SESSION_PATH" type="string" /></inputs>
@@ -162,7 +165,7 @@
       <notes><note-1>Reuse the owner core extracted from M-MASTER; the only deltas are: no stdio transport, no process.stdin end handler, persistent lifecycle, structured logging, SIGTERM graceful disconnect.</note-1></notes>
     </M-SERVE>
 
-    <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" LAYER="3" ORDER="1" STATUS="partial">
+    <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" LAYER="3" ORDER="1" STATUS="implemented">
       <contract>
         <purpose>Process entrypoint: load env, then choose mode. New: if invoked as serve (arg/env), run the daemon; else keep lock-based master/client dispatch.</purpose>
         <inputs><param name="argv" type="string[]" /><param name="env" type="object" /></inputs>
@@ -238,13 +241,13 @@
       </checkpoint>
     </Phase-1>
 
-    <Phase-2 name="ServeMode" status="pending">
-      <goal>Add the persistent daemon (serve) by extracting the owner core from master and reusing it without stdio; prove multi-client safety with tests.</goal>
-      <step-1 module="M-MASTER" status="pending" verification="V-M-MASTER">Add GRACE markup to src/master.ts, then extract the owner core (connect + socket listen + IPC dispatch + GlobalLock) into a shared function reused by master and serve.</step-1>
-      <step-2 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Add GRACE markup to src/telegram-client.ts, then fold in the 15s connect timeout and graceful disconnect (currently uncommitted) behind the owner core.</step-2>
-      <step-3 module="M-SERVE" status="pending" verification="V-M-SERVE">Implement runServe(): owner core + structured logging + SIGTERM graceful shutdown, no stdio, persistent lifecycle.</step-3>
-      <step-4 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Add the serve branch (serve arg / DAEMON=1); keep master/client fallback intact.</step-4>
-      <step-5 module="M-ENTRY" status="pending" verification="V-M-ENTRY">Optional: accept `mcp-telegram serve` subcommand for systemd ExecStart.</step-5>
+    <Phase-2 name="ServeMode" status="done">
+      <goal>Add the persistent daemon (serve) by extracting the owner core from master and reusing it without stdio; prove multi-client safety with tests. Gate: full suite 509/509 on Linux, grace lint 0, tsc clean.</goal>
+      <step-1 module="M-MASTER" status="done" verification="V-M-MASTER">GRACE markup + extracted startOwner() owner-core (socket listen + IPC dispatch + GlobalLock + graceful shutdown) reused by master and serve.</step-1>
+      <step-2 module="M-TELEGRAM" status="done" verification="V-M-TELEGRAM">GRACE markup + 15s connect timeout (BLOCK_TG_CONNECT) so the owner fails fast instead of hanging.</step-2>
+      <step-3 module="M-SERVE" status="done" verification="V-M-SERVE">Implemented src/serve.ts runServe(): claim lock + startOwner, no stdio, persistent; serve.test.ts proves 2-client routing + disconnect isolation.</step-3>
+      <step-4 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">Added the serve branch (serve arg / MCP_TELEGRAM_DAEMON=1); master/client fallback intact.</step-4>
+      <step-5 module="M-ENTRY" status="done" verification="V-M-ENTRY">No cli.ts change needed: `mcp-telegram serve` falls through cli.ts to index.ts, which dispatches to runServe. systemd ExecStart uses `mcp-telegram serve`.</step-5>
       <checkpoint>
         <condition-1>New serve.test.ts: two concurrent in-process socket connections both complete initialize and a tool call (telegram-status) with no AUTH_KEY_DUPLICATED.</condition-1>
         <condition-2>Closing one connection mid-flight does not affect the other; the daemon stays alive (DF-DISCONNECT).</condition-2>

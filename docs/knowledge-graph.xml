@@ -83,6 +83,7 @@
         <verification-ref>V-M-MASTER</verification-ref>
         <annotations>
           <fn-runMaster PURPOSE="Run the owner+stdio process" />
+          <fn-startOwner PURPOSE="Bootstrap the connection owner (socket + auto-connect + graceful shutdown); shared by master and serve" />
         </annotations>
       </M-MASTER>
 
@@ -97,7 +98,7 @@
         </annotations>
       </M-CLIENT>
 
-      <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" STATUS="planned">
+      <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" STATUS="implemented">
         <purpose>Persistent daemon owning the single connection and serving many concurrent IPC clients, with no stdio and no stdin-exit; runs under systemd until SIGTERM.</purpose>
         <path>src/serve.ts</path>
         <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO, M-MASTER</depends>
@@ -107,7 +108,7 @@
         </annotations>
       </M-SERVE>
 
-      <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" STATUS="partial">
+      <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" STATUS="implemented">
         <purpose>Process entrypoint: load env and select mode (serve | master | client).</purpose>
         <path>src/index.ts</path>
         <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE</depends>
