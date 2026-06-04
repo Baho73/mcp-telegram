@@ -257,11 +257,11 @@
       </checkpoint>
     </Phase-2>
 
-    <Phase-3 name="Deploy" status="pending">
-      <goal>Run the daemon on the VPS under systemd and switch clients to it, with observability restored and secrets moved server-side.</goal>
-      <step-1 module="M-SERVE" status="pending" verification="V-M-SERVE">Build this fork and install it on the VPS, replacing the stale global mcp-telegram@1.18.0.</step-1>
-      <step-2 module="M-SERVE" status="pending" verification="V-M-SERVE">Add packaging/mcp-telegram.service (Restart=always) + EnvironmentFile holding TELEGRAM_API_ID/HASH/SESSION_PATH; enable and start it.</step-2>
-      <step-3 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Update ~/.claude.json: keep ssh client launch, remove secrets from the inline command, set LogLevel=ERROR, drop 2&gt;/dev/null.</step-3>
+    <Phase-3 name="Deploy" status="done">
+      <goal>Run the daemon on the VPS under systemd and switch clients to it, with observability restored and secrets moved server-side. Staged: build + manual daemon smoke test (dev session) before the production cutover.</goal>
+      <step-1 module="M-SERVE" status="done" verification="V-M-SERVE">Built the fork on the VPS (/root/mcp-telegram-work/dist). The daemon runs this build directly; global mcp-telegram@1.18.0 left as rollback. Stage A smoke test (dev session + raw IPC probe) passed.</step-1>
+      <step-2 module="M-SERVE" status="done" verification="V-M-SERVE">Installed /etc/systemd/system/mcp-telegram.service (Restart=always, enabled) + /etc/mcp-telegram.env (600). Daemon active, authenticated as @IvanPonomarev via the AmneziaWG tunnel; live telegram-status probe returns Connected. Templates committed under packaging/.</step-2>
+      <step-3 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">~/.claude.json switched to the fork client (node dist/cli.js, client mode), LogLevel=ERROR, 2&gt;/dev/null dropped. Note: API creds stay in the client command because the entrypoint still requires them; server-side-only secrets is an optional follow-up needing an index.ts relaxation for client mode.</step-3>
       <checkpoint>
         <condition-1>UC-001: two Claude windows operate concurrently against one account, no AUTH_KEY_DUPLICATED in the daemon journal.</condition-1>
         <condition-2>UC-002: closing one window leaves the other working.</condition-2>
