@@ -1,3 +1,26 @@
+// FILE: src/lock.ts
+// VERSION: 1.0.0
+// START_MODULE_CONTRACT
+//   PURPOSE: Arbitrate single ownership of the Telegram connection via a PID lock file and resolve the IPC socket/lock paths from the session dir.
+//   SCOPE: Resolve session dir from TELEGRAM_SESSION_PATH; atomic O_EXCL lock acquire with stale-PID reclaim; release lock and socket.
+//   DEPENDS: none
+//   LINKS: M-LOCK
+//   ROLE: RUNTIME
+//   MAP_MODE: EXPORTS
+// END_MODULE_CONTRACT
+//
+// START_MODULE_MAP
+//   lockPath - resolve daemon.lock path from the session dir
+//   socketPath - resolve daemon.sock path from the session dir
+//   tryAcquireLock - atomically claim owner role (O_EXCL); reclaim stale locks via kill -0
+//   releaseLock - remove our own PID lock
+//   releaseSocket - unlink the IPC socket file
+// END_MODULE_MAP
+//
+// START_CHANGE_SUMMARY
+//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
+// END_CHANGE_SUMMARY
+
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -55,6 +78,7 @@ export function tryAcquireLock(): boolean {
     }
   }
 
+  // START_BLOCK_ACQUIRE
   try {
     // O_EXCL flag: atomic exclusive create — prevents TOCTOU race between two simultaneous starts
     writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
@@ -63,6 +87,7 @@ export function tryAcquireLock(): boolean {
     // EEXIST: another process just created the lock — we lost the race, become client
     return false;
   }
+  // END_BLOCK_ACQUIRE
 }
 
 export function releaseLock(): void {
