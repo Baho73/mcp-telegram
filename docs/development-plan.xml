@@ -273,7 +273,7 @@
 
     <Phase-4 name="Hardening" status="pending">
       <goal>Post-deploy hardening: document the shared-daemon deployment and tighten client-mode credentials. AFK-appropriate — reversible steps act, contract-affecting steps escalate.</goal>
-      <step-1 module="M-SERVE" status="pending" verification="V-M-SERVE">Write docs/guides/shared-daemon.md: serve mode, systemd unit + EnvironmentFile, client config, observability, rollback. Docs-only, reversible.</step-1>
+      <step-1 module="M-SERVE" status="done" verification="V-M-SERVE">Wrote docs/guides/shared-daemon.md (serve mode, systemd, client config, observability, rollback). Docs-only, reversible.</step-1>
       <step-2 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Make TELEGRAM_API_ID/HASH optional when the process runs as a client (the daemon holds the lock); require them only on the owner path. Update the M-DISPATCH MODULE_CONTRACT and add a selectMode test. NOTE: changes a public contract — one-way per the AFK matrix, escalate before acting.</step-2>
       <checkpoint>
         <condition-1>npm test green, grace lint 0, tsc clean.</condition-1>
