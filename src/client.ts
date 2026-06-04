@@ -1,3 +1,24 @@
+// FILE: src/client.ts
+// VERSION: 1.0.0
+// START_MODULE_CONTRACT
+//   PURPOSE: Per-window MCP server on stdio whose tool handlers proxy to the connection owner over the IPC socket (the ssh-stdio to IPC bridge). Hosts the co-located IpcClient.
+//   SCOPE: IpcClient (connect with retries, call, loginFlow, disconnect handling) and runClient (register tool schemas, rewire handlers to IPC, serve stdio).
+//   DEPENDS: M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM
+//   LINKS: M-CLIENT
+//   ROLE: RUNTIME
+//   MAP_MODE: EXPORTS
+// END_MODULE_CONTRACT
+//
+// START_MODULE_MAP
+//   IpcClient - client-side IPC: connect()/call(tool,args)/loginFlow()/destroy() over the Unix socket
+//   IpcClientOptions - timeouts and injectable connect fn for IpcClient
+//   runClient - run a stdio MCP server proxying every tool to the owner via IpcClient
+// END_MODULE_MAP
+//
+// START_CHANGE_SUMMARY
+//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
+// END_CHANGE_SUMMARY
+
 import { randomUUID } from "node:crypto";
 import { connect, type Socket } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -201,12 +222,14 @@ export class IpcClient {
 }
 
 function wireIpcProxies(server: McpServer, ipc: IpcClient): void {
+  // START_BLOCK_WIRE_PROXIES
   const s = server as unknown as McpServerInternal;
   for (const [name, tool] of Object.entries(s._registeredTools)) {
     Object.assign(tool, {
       handler: (args: Record<string, unknown>) => ipc.call(name, args),
     });
   }
+  // END_BLOCK_WIRE_PROXIES
 }
 
 export async function runClient(apiId: number, apiHash: string, version: string): Promise<void> {
