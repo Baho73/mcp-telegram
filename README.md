@@ -16,6 +16,14 @@
 
 An MCP (Model Context Protocol) server that connects AI assistants like Claude to Telegram via the MTProto protocol. Unlike bots, this runs as a **userbot** -- it operates under your personal Telegram account using [GramJS](https://github.com/nicedoc/gramjs), giving full access to your chats, contacts, and message history.
 
+> ### 🟢 Fork: multi-agent / concurrent clients
+>
+> This fork adds a **shared daemon (`serve` mode)** so **one** Telegram account can serve **many MCP clients at the same time** — multiple Claude Code windows, parallel sub-agents, or several IDEs — without the usual `AUTH_KEY_DUPLICATED` conflict.
+>
+> A single persistent daemon owns the one Telegram connection; every other process auto-detects it and becomes a thin client that proxies tool calls over a local Unix socket. Closing any client never drops the shared connection.
+>
+> → Setup (with a systemd unit and SSH usage): **[Shared daemon guide](docs/guides/shared-daemon.md)** · jump to [Multiple agents / concurrent clients](#multiple-agents--concurrent-clients-shared-daemon).
+
 ## Features
 
 - **Comprehensive tool coverage** -- the most full-featured Telegram MCP server available (80+ tools)
@@ -101,6 +109,22 @@ claude mcp add telegram-personal -s user \
 ```
 
 Each account gets its own session file — no conflicts.
+
+### Multiple agents / concurrent clients (shared daemon)
+
+The opposite of multiple accounts: **one** account driven by **many** clients at once — several Claude Code windows, parallel sub-agents, or multiple IDEs. Normally each process opens the same session and they evict one another with `AUTH_KEY_DUPLICATED`. Serve mode fixes this.
+
+Run a single persistent **daemon** that owns the one Telegram connection. Every other process auto-detects the daemon (via a PID lock) and becomes a thin client that proxies tool calls to it over a local Unix socket:
+
+```bash
+# On the host, once: start the daemon (owns the connection, no stdio)
+TELEGRAM_API_ID=YOUR_ID TELEGRAM_API_HASH=YOUR_HASH mcp-telegram serve
+# (or set MCP_TELEGRAM_DAEMON=1 instead of the `serve` argument)
+```
+
+Then point each MCP client at the **same** `mcp-telegram` build with the **same** `TELEGRAM_SESSION_PATH` — no `serve` argument. They connect to the daemon automatically; closing any client never drops the shared connection. Credentials are only required by the daemon (the owner), so client commands can omit `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` and keep them server-side.
+
+For production (systemd unit, `Restart=always`, EnvironmentFile, and reaching the daemon over SSH), see the **[Shared daemon guide](docs/guides/shared-daemon.md)**. Templates live in [`packaging/`](packaging/).
 
 ### Proxy Support
 
@@ -435,7 +459,9 @@ src/
 
 A Telegram session can only be used by **one process at a time**. If you get `AUTH_KEY_DUPLICATED`, it means another process is already using the same session file.
 
-**Solution**: Create separate sessions for each environment:
+**Want the same account in several clients/agents at once?** That's exactly what [serve mode (shared daemon)](#multiple-agents--concurrent-clients-shared-daemon) is for — one daemon owns the connection and all clients share it, so there's no conflict.
+
+**Different environments (e.g. laptop + server)?** Create separate sessions for each:
 
 ```bash
 # Local development
@@ -455,7 +481,7 @@ Then set `TELEGRAM_SESSION_PATH` in each environment's MCP config accordingly.
 - Phone number is **not required** -- QR-only authentication
 - No data is sent to third-party services -- all communication goes directly to Telegram servers via MTProto
 - QR login codes are generated locally and never leave your machine
-- **One session per process** -- using the same session in multiple processes simultaneously causes `AUTH_KEY_DUPLICATED` errors (see [Troubleshooting](#troubleshooting))
+- **One session per process** -- using the same session in multiple processes simultaneously causes `AUTH_KEY_DUPLICATED` errors (see [Troubleshooting](#troubleshooting)), unless you run [serve mode](#multiple-agents--concurrent-clients-shared-daemon), where one daemon owns the connection and clients share it over a root-only Unix socket
 - This is a **userbot** (personal account), not a bot -- respect the [Telegram Terms of Service](https://core.telegram.org/api/terms)
 
 ## License
