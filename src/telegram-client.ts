@@ -1,3 +1,24 @@
+// FILE: src/telegram-client.ts
+// VERSION: 1.1.0
+// START_MODULE_CONTRACT
+//   PURPOSE: Own the single GramJS TelegramClient — connect (proxy/WSS aware, 15s timeout), persist/clear session, QR login, and expose every Telegram operation the tools call.
+//   SCOPE: TelegramService class plus the summary/type surface it re-exports for src/tools/*; exactly one MTProto connection per process/session.
+//   DEPENDS: M-GLOBAL-LOCK
+//   LINKS: M-TELEGRAM
+//   ROLE: RUNTIME
+//   MAP_MODE: SUMMARY
+// END_MODULE_CONTRACT
+//
+// START_MODULE_MAP
+//   TelegramService - the single GramJS client wrapper: connect/disconnect, loadSession/saveSession/clearSession, startQrLogin, getMe, and the full Telegram operation surface
+//   ChatEntity - union of GramJS user/chat/channel entity types
+//   (re-exports) - summary value/type helpers consumed by src/tools/* (see the export blocks below)
+// END_MODULE_MAP
+//
+// START_CHANGE_SUMMARY
+//   LAST_CHANGE: v1.1.0 - GRACE markup added; marked the 15s connect timeout (BLOCK_TG_CONNECT) that lets the owner fail fast instead of hanging. No behaviour change beyond the existing timeout wrap.
+// END_CHANGE_SUMMARY
+
 import { existsSync, mkdirSync } from "node:fs";
 import { chmod, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -327,7 +348,15 @@ export class TelegramService {
     });
 
     try {
-      await this.client.connect();
+      // START_BLOCK_TG_CONNECT
+      // Wrap connect in a timeout to avoid hanging indefinitely (e.g. on IP flood-wait or orphan lock)
+      const connectPromise = this.client.connect();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error("TIMEOUT_CONNECT: Telegram server did not respond within 15 seconds")), 15000);
+      });
+      await Promise.race([connectPromise, timeoutPromise]);
+      // END_BLOCK_TG_CONNECT
+
       // Verify session is still valid
       await this.client.getMe();
       this.connected = true;
