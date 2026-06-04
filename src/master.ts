@@ -1,4 +1,26 @@
-import { createServer, type Socket } from "node:net";
+// FILE: src/master.ts
+// VERSION: 1.1.0
+// START_MODULE_CONTRACT
+//   PURPOSE: Connection-owner core shared by master (stdio) and serve (daemon) modes — owns the single TelegramService, listens on the IPC socket, and dispatches per-client tool/login requests serialized by GlobalLock.
+//   SCOPE: handleClient/handleToolRequest/handleLoginStart IPC dispatch; startOwner() owner bootstrap (socket + auto-connect + graceful shutdown); runMaster() = startOwner + own stdio window.
+//   DEPENDS: M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO
+//   LINKS: M-MASTER
+//   ROLE: RUNTIME
+//   MAP_MODE: EXPORTS
+// END_MODULE_CONTRACT
+//
+// START_MODULE_MAP
+//   handleClient - per-socket IPC handler: parse, FIFO-queue, dispatch tool/login requests
+//   startOwner - bootstrap the connection owner (socket server + auto-connect + signal handlers); shared by master and serve
+//   runMaster - startOwner plus a stdio MCP server for the launching window (legacy/fallback owner mode)
+//   OwnerHandle - handle returned by startOwner (server, srv, gracefulExit)
+// END_MODULE_MAP
+//
+// START_CHANGE_SUMMARY
+//   LAST_CHANGE: v1.1.0 - GRACE markup + extracted startOwner() owner-core from runMaster so the serve daemon (M-SERVE) can reuse it without stdio. Folded in graceful SIGINT/SIGTERM/stdin shutdown. handleClient semantics unchanged.
+// END_CHANGE_SUMMARY
+
+import { createServer, type Server, type Socket } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { GlobalLock } from "./global-lock.js";
@@ -27,8 +49,6 @@ function cleanup() {
 }
 
 process.on("exit", cleanup);
-process.on("SIGINT", () => process.exit(0));
-process.on("SIGTERM", () => process.exit(0));
 
 // Serializes tool calls with QR login — login holds the lock for up to minutes,
 // tool calls queue behind it. Prevents tool calls from running against a stale
@@ -148,18 +168,41 @@ async function handleLoginStart(socket: Socket, req: IpcLoginStart, telegram: Te
   }
 }
 
-export async function runMaster(apiId: number, apiHash: string, version: string): Promise<void> {
-  const telegram = new TelegramService(apiId, apiHash);
+export interface OwnerHandle {
+  server: McpServer;
+  srv: Server;
+  gracefulExit: () => Promise<void>;
+}
+
+// START_CONTRACT: startOwner
+//   PURPOSE: Bootstrap the connection owner shared by master and serve: build the tool registry, listen on the IPC socket, install graceful shutdown, and auto-connect the single Telegram client.
+//   INPUTS: { telegram: TelegramService, version: string, opts?: { label?: string } }
+//   OUTPUTS: { Promise<OwnerHandle> - the MCP registry server, the net.Server, and a gracefulExit fn }
+//   SIDE_EFFECTS: Unlinks/creates the IPC socket, registers SIGINT/SIGTERM handlers, starts a Telegram connection.
+//   LINKS: M-MASTER, M-SERVE
+// END_CONTRACT: startOwner
+export async function startOwner(
+  telegram: TelegramService,
+  version: string,
+  opts: { label?: string } = {},
+): Promise<OwnerHandle> {
+  const label = opts.label ?? "mcp-telegram";
 
   const server = new McpServer({ name: "mcp-telegram", version });
   registerTools(server, telegram);
   const mcpServer = server as unknown as McpServerInternal;
 
-  // Remove stale socket file from previous crash before attempting to listen (HIGH-2)
+  // Remove stale socket file from a previous crash before attempting to listen.
   releaseSocket();
 
   const sock = socketPath();
-  const srv = createServer((socket) => handleClient(socket, mcpServer, telegram));
+  // START_BLOCK_ACCEPT
+  const srv = createServer((socket) => {
+    console.error(`[${label}][handleClient][BLOCK_ACCEPT] client connected`);
+    socket.on("close", () => console.error(`[${label}][handleClient][BLOCK_CLOSE] client disconnected`));
+    handleClient(socket, mcpServer, telegram);
+  });
+  // END_BLOCK_ACCEPT
 
   await new Promise<void>((resolve, reject) => {
     srv.listen(sock, resolve);
@@ -171,29 +214,55 @@ export async function runMaster(apiId: number, apiHash: string, version: string)
     await chmod(sock, 0o600);
   } catch {}
 
-  console.error(`[mcp-telegram] Master mode — IPC socket ready: ${sock}`);
+  console.error(`[${label}] IPC socket ready: ${sock}`);
 
-  // Parent (Claude Code / MCP client) can close stdio without sending a signal.
-  // Without this, the process keeps running as an orphan with a live Telegram connection,
-  // blocking auth_key from being reused — causes AUTH_KEY_DUPLICATED on next start.
-  process.stdin.on("end", () => process.exit(0));
+  let shuttingDown = false;
+  const gracefulExit = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[${label}] Shutting down, disconnecting from Telegram...`);
+    try {
+      await telegram.disconnect();
+    } catch (err) {
+      console.error(`[${label}] Disconnect error:`, err);
+    }
+    process.exit(0);
+  };
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("[mcp-telegram] MCP server running on stdio (master)");
+  process.on("SIGINT", gracefulExit);
+  process.on("SIGTERM", gracefulExit);
 
-  // Auto-connect with saved session — catch to avoid unhandled rejection (MEDIUM-2)
+  // Auto-connect with saved session — catch to avoid unhandled rejection.
+  // START_BLOCK_TG_CONNECT
   telegram
     .loadSession()
     .then(async () => {
       if (await telegram.connect()) {
         const me = await telegram.getMe();
-        console.error(`[mcp-telegram] Auto-connected as @${me.username}`);
+        console.error(`[${label}][boot][BLOCK_TG_CONNECT] connected as @${me.username}`);
       } else if (telegram.lastError) {
-        console.error(`[mcp-telegram] ${telegram.lastError}`);
+        console.error(`[${label}] ${telegram.lastError}`);
       }
     })
     .catch((err: unknown) => {
-      console.error("[mcp-telegram] Auto-connect failed:", err);
+      console.error(`[${label}] Auto-connect failed:`, err);
     });
+  // END_BLOCK_TG_CONNECT
+
+  return { server, srv, gracefulExit };
+}
+
+export async function runMaster(apiId: number, apiHash: string, version: string): Promise<void> {
+  const telegram = new TelegramService(apiId, apiHash);
+  const { server, gracefulExit } = await startOwner(telegram, version, { label: "mcp-telegram (master)" });
+
+  // Parent (Claude Code / MCP client) can close stdio without sending a signal.
+  // Without this, the process keeps running as an orphan with a live Telegram connection,
+  // blocking auth_key from being reused — causes AUTH_KEY_DUPLICATED on next start.
+  process.stdin.on("end", gracefulExit);
+
+  // Master also serves the launching window directly over stdio.
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error("[mcp-telegram] MCP server running on stdio (master)");
 }
