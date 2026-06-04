@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "id": "2026-06-04T151053-2c88",
+  "createdAt": "2026-06-04T15:10:53.423Z",
+  "expiresAt": "2026-06-04T17:10:53.423Z",
+  "hours": 2,
+  "budgetPercent": null,
+  "checkpointMinutes": 30,
+  "status": "completed",
+  "commits": 2,
+  "escalations": 2,
+  "deferred": 2,
+  "lastTickAt": "2026-06-04T15:22:48.415Z",
+  "stopReason": null,
+  "openAsks": [],
+  "answers": {
+    "286b24": {
+      "verb": "A",
+      "raw": "286b24:A",
+      "source": "button",
+      "recognized": true,
+      "receivedAt": "2026-06-04T15:15:17.636Z"
+    }
+  }
+}
