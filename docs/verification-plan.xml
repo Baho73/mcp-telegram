@@ -59,9 +59,10 @@
       <scenarios>
         <scenario-1 kind="success">First caller acquires; second sees the live PID and becomes a client.</scenario-1>
         <scenario-2 kind="success">Stale lock (dead PID) is reclaimed.</scenario-2>
+        <scenario-3 kind="regression">releaseSocket keeps the socket when a live foreign process owns the lock (lock.test.ts "keeps socket when a live foreign process owns the lock"); still removes it when the lock is ours or the owner PID is dead/absent.</scenario-3>
       </scenarios>
       <required-log-markers><marker-1>[lock][tryAcquireLock][BLOCK_ACQUIRE]</marker-1></required-log-markers>
-      <required-trace-assertions><assertion-1>socketPath() is derived from TELEGRAM_SESSION_PATH dir.</assertion-1></required-trace-assertions>
+      <required-trace-assertions><assertion-1>socketPath() is derived from TELEGRAM_SESSION_PATH dir.</assertion-1><assertion-2>releaseSocket must not unlink a socket whose lock PID is a different, still-alive process.</assertion-2></required-trace-assertions>
       <wave-follow-up>Daemon-owns-lock case verified in serve tests.</wave-follow-up>
       <phase-follow-up>Covered by full suite.</phase-follow-up>
     </V-M-LOCK>

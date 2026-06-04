@@ -1,5 +1,5 @@
 // FILE: src/lock.ts
-// VERSION: 1.0.0
+// VERSION: 1.1.0
 // START_MODULE_CONTRACT
 //   PURPOSE: Arbitrate single ownership of the Telegram connection via a PID lock file and resolve the IPC socket/lock paths from the session dir.
 //   SCOPE: Resolve session dir from TELEGRAM_SESSION_PATH; atomic O_EXCL lock acquire with stale-PID reclaim; release lock and socket.
@@ -14,11 +14,11 @@
 //   socketPath - resolve daemon.sock path from the session dir
 //   tryAcquireLock - atomically claim owner role (O_EXCL); reclaim stale locks via kill -0
 //   releaseLock - remove our own PID lock
-//   releaseSocket - unlink the IPC socket file
+//   releaseSocket - unlink the IPC socket file, but only when it is not owned by a live foreign process
 // END_MODULE_MAP
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
+//   LAST_CHANGE: v1.1.0 - Fix: releaseSocket now guards by lock ownership (mirrors releaseLock), so a non-owner process's exit cleanup no longer deletes the live daemon's socket. Regression: lock.test.ts "keeps socket when a live foreign process owns the lock".
 // END_CHANGE_SUMMARY
 
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -104,6 +104,25 @@ export function releaseLock(): void {
 export function releaseSocket(): void {
   try {
     const sock = socketPath();
-    if (existsSync(sock)) unlinkSync(sock);
+    if (!existsSync(sock)) return;
+    // START_BLOCK_RELEASE_SOCKET_GUARD
+    // Ownership guard (mirrors releaseLock): never unlink a socket owned by a DIFFERENT,
+    // still-alive process. Without this, any master.ts-importing process's exit cleanup
+    // (e.g. a test run on the daemon host) would delete the live daemon's socket file,
+    // leaving the daemon listening in memory but unreachable for new clients.
+    const lock = lockPath();
+    if (existsSync(lock)) {
+      const pid = Number.parseInt(readFileSync(lock, "utf-8").trim(), 10);
+      if (!Number.isNaN(pid) && pid !== process.pid) {
+        try {
+          process.kill(pid, 0); // foreign owner still alive?
+          return; // yes — leave its socket alone
+        } catch {
+          // ESRCH: stale owner — safe to remove
+        }
+      }
+    }
+    // END_BLOCK_RELEASE_SOCKET_GUARD
+    unlinkSync(sock);
   } catch {}
 }
