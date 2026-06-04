@@ -4,7 +4,7 @@
 // VERSION: 1.0.0
 // START_MODULE_CONTRACT
 //   PURPOSE: Process entrypoint — load env, then select the run mode: serve (daemon), else lock-based master vs client.
-//   SCOPE: Redirect stdout->stderr for MCP safety, validate API credentials; dispatch to runServe (serve arg / MCP_TELEGRAM_DAEMON=1), or acquire the ownership lock and run master/client.
+//   SCOPE: Redirect stdout->stderr for MCP safety; dispatch to runServe (serve arg / MCP_TELEGRAM_DAEMON=1), or acquire the ownership lock and run master/client. API credentials are required only on the owner paths (serve/master); client mode runs without them.
 //   DEPENDS: M-LOCK, M-MASTER, M-CLIENT, M-SERVE
 //   LINKS: M-DISPATCH
 //   ROLE: SCRIPT
@@ -12,7 +12,7 @@
 // END_MODULE_CONTRACT
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.1.0 - Added the serve (daemon) dispatch branch (Phase 2); master/client fallback unchanged.
+//   LAST_CHANGE: v1.2.0 - Credentials now required only on owner paths (serve/master); client mode runs without TELEGRAM_API_ID/HASH so secrets can stay server-side (Phase 4, escalation-approved).
 // END_CHANGE_SUMMARY
 
 // Redirect console.log to stderr BEFORE any imports.
@@ -32,11 +32,16 @@ const { version } = require("../package.json") as { version: string };
 const API_ID = Number(process.env.TELEGRAM_API_ID);
 const API_HASH = process.env.TELEGRAM_API_HASH;
 
-if (!API_ID || !API_HASH) {
-  console.error("[mcp-telegram] Missing TELEGRAM_API_ID and TELEGRAM_API_HASH");
-  console.error("Get your credentials at https://my.telegram.org/apps (API development tools)");
-  console.error("Set them in .env or export as environment variables");
-  process.exit(1);
+// Credentials are required only on the OWNER paths (serve/master) that open the real
+// Telegram connection. A client proxies every call over IPC and never connects, so it
+// runs without them — letting secrets stay server-side.
+function requireCreds(): void {
+  if (!API_ID || !API_HASH) {
+    console.error("[mcp-telegram] Missing TELEGRAM_API_ID and TELEGRAM_API_HASH (required to own the Telegram connection)");
+    console.error("Get your credentials at https://my.telegram.org/apps (API development tools)");
+    console.error("Set them in .env or export as environment variables");
+    process.exit(1);
+  }
 }
 
 async function main() {
@@ -44,6 +49,7 @@ async function main() {
   // Persistent daemon mode: `mcp-telegram serve` or MCP_TELEGRAM_DAEMON=1.
   // The daemon owns the connection with no stdio; every other process becomes a client.
   if (process.argv[2] === "serve" || process.env.MCP_TELEGRAM_DAEMON === "1") {
+    requireCreds();
     console.error("[mcp-telegram] Starting in serve (daemon) mode");
     const { runServe } = await import("./serve.js");
     await runServe(API_ID, API_HASH as string, version);
@@ -53,13 +59,16 @@ async function main() {
   const isMaster = tryAcquireLock();
 
   if (isMaster) {
+    requireCreds();
     console.error("[mcp-telegram] Starting as master process");
     const { runMaster } = await import("./master.js");
     await runMaster(API_ID, API_HASH as string, version);
   } else {
-    console.error("[mcp-telegram] Starting as client process (master already running)");
+    // Client proxies all tool calls to the owner over IPC; the dummy TelegramService is
+    // never used for real calls, so API credentials are optional here.
+    console.error("[mcp-telegram] Starting as client process (owner already running)");
     const { runClient } = await import("./client.js");
-    await runClient(API_ID, API_HASH as string, version);
+    await runClient(API_ID || 0, API_HASH ?? "", version);
   }
   // END_BLOCK_SELECT_MODE
 }
