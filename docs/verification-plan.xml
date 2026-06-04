@@ -1,0 +1,255 @@
+<VerificationPlan VERSION="0.2.0">
+  <GlobalPolicy>
+    <log-format>Current: [mcp-telegram] message (stderr). Target: [Module][function][BLOCK_NAME] message.</log-format>
+    <deterministic-first>true</deterministic-first>
+    <module-level-focus>Fast deterministic checks close to the module; GramJS and IPC sockets are faked, never hitting the real Telegram network.</module-level-focus>
+    <wave-level-focus>Checks only the merged surfaces touched by the current wave (IPC protocol plus owner-core/serve wiring).</wave-level-focus>
+    <phase-level-focus>Full suite (npm test) plus typecheck (tsc --noEmit), biome lint, and grace lint.</phase-level-focus>
+    <redaction>Never log auth_key, session strings, TELEGRAM_API_HASH, proxy credentials, or message contents.</redaction>
+    <stdout-discipline>Per connection, stdout carries only the MCP JSON-RPC stream; diagnostics go to stderr only.</stdout-discipline>
+  </GlobalPolicy>
+
+  <CriticalFlows>
+    <VF-CONNECT NAME="MultiClientConnect" USE_CASES="UC-001" DATA_FLOW="DF-CONNECT" PRIORITY="high">
+      <scenario>Two clients connect to a running daemon and each completes MCP initialize plus telegram-status.</scenario>
+      <expected-outcome>Both report connected; daemon log shows exactly one TelegramClient and two accepted connections; no AUTH_KEY_DUPLICATED.</expected-outcome>
+      <required-signals>
+        <log-marker>[serve][handleClient][BLOCK_ACCEPT]</log-marker>
+        <log-marker>[serve][boot][BLOCK_TG_CONNECT]</log-marker>
+        <trace-sequence>BLOCK_ACQUIRE_LOCK -> BLOCK_TG_CONNECT -> BLOCK_ACCEPT (x2)</trace-sequence>
+      </required-signals>
+    </VF-CONNECT>
+
+    <VF-TOOLCALL NAME="NoCrossTalk" USE_CASES="UC-004" DATA_FLOW="DF-TOOLCALL" PRIORITY="high">
+      <scenario>Two clients issue tool calls concurrently; each receives its own response.</scenario>
+      <expected-outcome>Response ids match request ids per connection; no response leaks across sockets.</expected-outcome>
+      <required-signals>
+        <log-marker>[serve][dispatch][BLOCK_TOOL]</log-marker>
+        <trace-sequence>BLOCK_ENQUEUE -> BLOCK_TOOL -> BLOCK_RESPOND (per socket)</trace-sequence>
+      </required-signals>
+    </VF-TOOLCALL>
+
+    <VF-DISCONNECT NAME="IsolatedDisconnect" USE_CASES="UC-002" DATA_FLOW="DF-DISCONNECT" PRIORITY="high">
+      <scenario>One client disconnects mid-session while the other keeps working.</scenario>
+      <expected-outcome>Only the closing client's state is torn down; daemon and other client unaffected.</expected-outcome>
+      <required-signals>
+        <log-marker>[serve][handleClient][BLOCK_CLOSE]</log-marker>
+        <trace-sequence>BLOCK_CLOSE must NOT trigger TelegramService.disconnect</trace-sequence>
+      </required-signals>
+    </VF-DISCONNECT>
+  </CriticalFlows>
+
+  <ModuleVerification>
+    <V-M-IPC-PROTO MODULE="M-IPC-PROTO" PRIORITY="high">
+      <test-files><file>src/__tests__/ipc-protocol.test.ts</file><file>src/__tests__/ipc-protocol-branches.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/ipc-protocol.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">Round-trip encode/parse of tool and login messages.</scenario-1>
+        <scenario-2 kind="failure">Malformed line is rejected without crashing the stream.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[ipc-protocol][parseMessages][BLOCK_PARSE_MESSAGES]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Partial buffer without newline yields no messages and retains the remainder.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Exercised by serve/master IPC tests.</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-IPC-PROTO>
+
+    <V-M-LOCK MODULE="M-LOCK" PRIORITY="high">
+      <test-files><file>src/__tests__/lock.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/lock.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">First caller acquires; second sees the live PID and becomes a client.</scenario-1>
+        <scenario-2 kind="success">Stale lock (dead PID) is reclaimed.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[lock][tryAcquireLock][BLOCK_ACQUIRE]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>socketPath() is derived from TELEGRAM_SESSION_PATH dir.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Daemon-owns-lock case verified in serve tests.</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-LOCK>
+
+    <V-M-GLOBAL-LOCK MODULE="M-GLOBAL-LOCK" PRIORITY="high">
+      <test-files><file>src/__tests__/global-lock.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/global-lock.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">Tasks run strictly FIFO; a long task blocks the queue.</scenario-1>
+        <scenario-2 kind="failure">A throwing task releases the lock for the next task.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[global-lock][run][BLOCK_ENQUEUE]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>No two tasks execute concurrently.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Underpins no-cross-talk flow.</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-GLOBAL-LOCK>
+
+    <V-M-TOOLS-SHARED MODULE="M-TOOLS-SHARED" PRIORITY="medium">
+      <test-files><file>src/__tests__/tools/shared.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/tools/shared.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">ok/fail produce the documented ToolResponse shape.</scenario-1>
+        <scenario-2 kind="failure">requireConnection rejects when not connected; isSafeAbsolutePath blocks traversal.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[tools][requireConnection][BLOCK_REQUIRE_CONNECTION]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Unsafe paths never reach the filesystem.</assertion-1></required-trace-assertions>
+      <wave-follow-up>none</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-TOOLS-SHARED>
+
+    <V-M-TELEGRAM MODULE="M-TELEGRAM" PRIORITY="high">
+      <test-files><file>src/__tests__/runclient-integration.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/runclient-integration.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">connect() loads session, getMe() succeeds, connected=true.</scenario-1>
+        <scenario-2 kind="failure">connect() that exceeds 15s rejects with TIMEOUT_CONNECT instead of hanging.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[telegram][connect][BLOCK_TG_CONNECT]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Failure path does not mark connected=true.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Single-client ownership exercised by serve tests.</wave-follow-up>
+      <phase-follow-up>Full suite; GramJS faked, no real network.</phase-follow-up>
+    </V-M-TELEGRAM>
+
+    <V-M-IPC-CLIENT MODULE="M-IPC-CLIENT" PRIORITY="high">
+      <test-files><file>src/__tests__/ipc-client.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/ipc-client.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">connect() reaches a daemon-owned socket and call() returns the tool response.</scenario-1>
+        <scenario-2 kind="failure">Backend gone mid-call surfaces IPC_BACKEND_GONE, not a hang.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[ipc-client][connect][BLOCK_CONNECT]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Response is matched to its request id.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Verified against the new daemon socket.</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-IPC-CLIENT>
+
+    <V-M-TOOLS MODULE="M-TOOLS" PRIORITY="medium">
+      <test-files><file>src/__tests__/manifest.test.ts</file><file>src/__tests__/wire-ipc-proxies.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/manifest.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">registerTools registers every category once; manifest is stable.</scenario-1>
+        <scenario-2 kind="failure">Unknown tool name dispatch yields a stable error.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[tools][registerTools][BLOCK_REGISTER]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Registry is usable as an IPC dispatch table without a stdio transport.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Used by serve as dispatch table.</wave-follow-up>
+      <phase-follow-up>Covered by full suite.</phase-follow-up>
+    </V-M-TOOLS>
+
+    <V-M-MASTER MODULE="M-MASTER" PRIORITY="high">
+      <test-files><file>src/__tests__/ipc-master.test.ts</file><file>src/__tests__/master-login.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/ipc-master.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">Master accepts a client, dispatches a tool over IPC, returns the response.</scenario-1>
+        <scenario-2 kind="success">Owner core extraction keeps master behaviour identical (regression).</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[mcp-telegram][handleClient][BLOCK_HANDLE_CLIENT]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Per-socket FIFO preserved after extraction.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Shared owner core re-verified by serve tests.</wave-follow-up>
+      <phase-follow-up>Full suite.</phase-follow-up>
+    </V-M-MASTER>
+
+    <V-M-CLIENT MODULE="M-CLIENT" PRIORITY="high">
+      <test-files><file>src/__tests__/wire-ipc-proxies.test.ts</file><file>src/__tests__/runclient-integration.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/wire-ipc-proxies.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">Each tool handler is rewired to proxy via IpcClient with identical schema.</scenario-1>
+        <scenario-2 kind="failure">Backend gone surfaces an error to the window, not a silent hang.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[mcp-telegram][wireIpcProxies][BLOCK_WIRE_PROXIES]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Proxy preserves the originating JSON-RPC id space.</assertion-1></required-trace-assertions>
+      <wave-follow-up>Confirms socat is unnecessary.</wave-follow-up>
+      <phase-follow-up>Full suite.</phase-follow-up>
+    </V-M-CLIENT>
+
+    <V-M-SERVE MODULE="M-SERVE" PRIORITY="high">
+      <test-files><file>src/__tests__/serve.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/serve.test.ts</check-1><check-2>tsx --test 'src/**/*.test.ts'</check-2></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">Daemon boots, connects one TelegramService, accepts two concurrent socket clients; both run telegram-status; no AUTH_KEY_DUPLICATED.</scenario-1>
+        <scenario-2 kind="success">Closing one client does not disconnect Telegram or affect the other (DF-DISCONNECT).</scenario-2>
+        <scenario-3 kind="failure">No StdioServerTransport is attached and process.stdin end does NOT terminate the daemon.</scenario-3>
+      </scenarios>
+      <required-log-markers>
+        <marker-1>[serve][boot][BLOCK_TG_CONNECT]</marker-1>
+        <marker-2>[serve][handleClient][BLOCK_ACCEPT]</marker-2>
+        <marker-3>[serve][handleClient][BLOCK_CLOSE]</marker-3>
+      </required-log-markers>
+      <required-trace-assertions>
+        <assertion-1>Exactly one BLOCK_TG_CONNECT per daemon lifetime.</assertion-1>
+        <assertion-2>BLOCK_CLOSE never triggers TelegramService.disconnect.</assertion-2>
+      </required-trace-assertions>
+      <wave-follow-up>Run with the full IPC suite to confirm no master regression.</wave-follow-up>
+      <phase-follow-up>On the VPS: live UC-001/UC-002/UC-003 acceptance from the journal.</phase-follow-up>
+    </V-M-SERVE>
+
+    <V-M-DISPATCH MODULE="M-DISPATCH" PRIORITY="high">
+      <test-files><file>src/__tests__/runclient-integration.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/runclient-integration.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">serve arg / DAEMON=1 selects runServe; otherwise lock-based master/client dispatch is unchanged.</scenario-1>
+        <scenario-2 kind="failure">Missing API creds fail fast with MISSING_API_CREDS.</scenario-2>
+      </scenarios>
+      <required-log-markers><marker-1>[mcp-telegram][main][BLOCK_SELECT_MODE]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>master/client branches are byte-for-byte behaviour-preserved.</assertion-1></required-trace-assertions>
+      <wave-follow-up>none</wave-follow-up>
+      <phase-follow-up>Full suite.</phase-follow-up>
+    </V-M-DISPATCH>
+
+    <V-M-ENTRY MODULE="M-ENTRY" PRIORITY="low">
+      <test-files><file>src/__tests__/manifest.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/manifest.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">`login` arg routes to QR login; default imports the main entrypoint; optional `serve` alias routes to daemon.</scenario-1>
+      </scenarios>
+      <required-log-markers><marker-1>[mcp-telegram][cli][BLOCK_DISPATCH_ARG]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Unknown args fall through to the main entrypoint.</assertion-1></required-trace-assertions>
+      <wave-follow-up>none</wave-follow-up>
+      <phase-follow-up>Full suite.</phase-follow-up>
+    </V-M-ENTRY>
+  </ModuleVerification>
+
+  <PhaseGates>
+    <Gate-Phase-1 PHASE="Phase-1">
+      <goal>Existing modules adopted under GRACE with no behaviour change.</goal>
+      <commands>
+        <command-1>npm test</command-1>
+        <command-2>npm run typecheck</command-2>
+        <command-3>grace lint --path .</command-3>
+      </commands>
+      <required-evidence>
+        <evidence-1>grace lint returns 0 issues; every graph module exists in the plan with a V-M-xxx entry.</evidence-1>
+        <evidence-2>Existing test suite is green with no source edits.</evidence-2>
+      </required-evidence>
+    </Gate-Phase-1>
+
+    <Gate-Phase-2 PHASE="Phase-2">
+      <goal>serve mode implemented and proven multi-client safe.</goal>
+      <commands>
+        <command-1>tsx --test src/__tests__/serve.test.ts</command-1>
+        <command-2>npm test</command-2>
+        <command-3>npm run typecheck</command-3>
+        <command-4>npm run lint</command-4>
+        <command-5>grace lint --path .</command-5>
+      </commands>
+      <required-evidence>
+        <evidence-1>VF-CONNECT, VF-TOOLCALL, VF-DISCONNECT pass with faked GramJS.</evidence-1>
+        <evidence-2>No AUTH_KEY_DUPLICATED across two concurrent sessions in the test.</evidence-2>
+        <evidence-3>master/client regression suite still green.</evidence-3>
+      </required-evidence>
+    </Gate-Phase-2>
+
+    <Gate-Phase-3 PHASE="Phase-3">
+      <goal>Daemon live on the VPS under systemd; clients switched over; observability restored.</goal>
+      <commands>
+        <command-1>systemctl status mcp-telegram (active, Restart=always)</command-1>
+        <command-2>journalctl -u mcp-telegram (connect/disconnect, single TG connect)</command-2>
+      </commands>
+      <required-evidence>
+        <evidence-1>UC-001..UC-003 verified with two real Claude windows.</evidence-1>
+        <evidence-2>UC-005: failures visible in the journal (no QUIET / 2&gt;/dev/null blindness).</evidence-2>
+        <evidence-3>Secrets present only in the server EnvironmentFile, not in ~/.claude.json.</evidence-3>
+      </required-evidence>
+    </Gate-Phase-3>
+  </PhaseGates>
+
+  <FailurePackets>
+    <!-- Canonical packet shapes live in docs/operational-packets.xml. Failure handoffs carry:
+         scenario, expected-evidence, observed-evidence, first-divergent-block, next-action. -->
+  </FailurePackets>
+</VerificationPlan>

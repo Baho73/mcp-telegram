@@ -1,0 +1,97 @@
+<RequirementsAnalysis VERSION="0.2.0">
+  <Project>
+    <name>mcp-telegram (overpod fork)</name>
+    <annotation>MCP server for a Telegram userbot built on GramJS/MTProto: messages, media, reactions, polls, stories, groups, stars and more. Runs over stdio; on the VPS it is launched via SSH. Master/IPC architecture: a master process owns the single Telegram (auth_key) connection and serializes tool calls through an IPC socket.</annotation>
+    <keywords>mcp, mcp-server, model-context-protocol, telegram, gramjs, mtproto, userbot, claude, ai-tools</keywords>
+  </Project>
+
+  <Actors>
+    <actor-User>A person running one or more Claude Code (or other MCP client) windows that drive the same Telegram account.</actor-User>
+    <actor-Daemon>The persistent server process on the VPS that owns the single Telegram connection and serves multiple MCP clients.</actor-Daemon>
+    <actor-Operator>Administrator maintaining the VPS, systemd unit, session file, and AmneziaWG tunnel.</actor-Operator>
+  </Actors>
+
+  <UseCases>
+    <!-- Source of truth: .ralphex-plans/2026-06-04-shared-telegram-daemon-A2.md (variant A2). -->
+
+    <UC-001>
+      <Actor>User</Actor>
+      <Action>Opens several Claude Code windows that each use the telegram MCP server against one Telegram account.</Action>
+      <Goal>All windows work simultaneously without AUTH_KEY_DUPLICATED or reconnect ping-pong.</Goal>
+      <Preconditions>A valid Telegram session file exists on the VPS; the daemon is running; Telegram is reachable (AmneziaWG tunnel up).</Preconditions>
+      <AcceptanceCriteria>Two or more concurrent client connections each complete the MCP initialize handshake and execute tool calls (e.g. telegram-status) with no AUTH_KEY_DUPLICATED in the daemon log.</AcceptanceCriteria>
+      <Priority>high</Priority>
+      <RelatedFlows>DF-CONNECT</RelatedFlows>
+    </UC-001>
+
+    <UC-002>
+      <Actor>User</Actor>
+      <Action>Closes one client window (or its ssh drops) mid-session while other windows keep working.</Action>
+      <Goal>Only that client's MCP session ends; other sessions and the Telegram connection are unaffected.</Goal>
+      <Preconditions>At least two clients connected to the daemon.</Preconditions>
+      <AcceptanceCriteria>Closing one connection tears down only its session; the daemon process and the shared TelegramClient stay alive; the other client continues executing tool calls.</AcceptanceCriteria>
+      <Priority>high</Priority>
+      <RelatedFlows>DF-DISCONNECT</RelatedFlows>
+    </UC-002>
+
+    <UC-003>
+      <Actor>Operator</Actor>
+      <Action>Restarts the daemon (systemctl restart) or the daemon crashes and systemd restarts it.</Action>
+      <Goal>Clients transparently reconnect without manual intervention.</Goal>
+      <Preconditions>systemd unit installed with Restart=always; clients use ssh which Claude respawns and which re-connects to the daemon socket.</Preconditions>
+      <AcceptanceCriteria>After restart, a new client connection succeeds and the single TelegramClient is re-established exactly once.</AcceptanceCriteria>
+      <Priority>medium</Priority>
+      <RelatedFlows>DF-RESTART</RelatedFlows>
+    </UC-003>
+
+    <UC-004>
+      <Actor>User</Actor>
+      <Action>Runs operations in parallel: sends a message in one window while reading unread in another.</Action>
+      <Goal>Each client receives its own correct response with no cross-talk between sessions.</Goal>
+      <Preconditions>Two clients connected; each has its own JSON-RPC id space.</Preconditions>
+      <AcceptanceCriteria>Responses are routed to the originating connection; no response leaks across sessions; requests are serialized over the one Telegram connection without observable corruption.</AcceptanceCriteria>
+      <Priority>high</Priority>
+      <RelatedFlows>DF-TOOLCALL</RelatedFlows>
+    </UC-004>
+
+    <UC-005>
+      <Actor>Operator</Actor>
+      <Action>Investigates why a session failed.</Action>
+      <Goal>Root cause is visible in the daemon log rather than guessed.</Goal>
+      <Preconditions>Daemon logs to a file or journald; ssh client no longer suppresses all output (LogLevel reduced, no 2&gt;/dev/null on the remote command).</Preconditions>
+      <AcceptanceCriteria>Daemon log records client connect/disconnect, the single TelegramClient start, Telegram errors, and reconnects with enough detail to diagnose a future outage.</AcceptanceCriteria>
+      <Priority>medium</Priority>
+      <RelatedFlows>DF-CONNECT, DF-TOOLCALL</RelatedFlows>
+    </UC-005>
+  </UseCases>
+
+  <NonGoals>
+    <item-1>Multiple Telegram accounts in one daemon (separate session files already cover that; see docs/guides/multiple-accounts.md).</item-1>
+    <item-2>Public HTTP/SSE transport exposed to the network (rejected as variant A1; keep the ssh-stdio scheme, no public port).</item-2>
+    <item-3>Push notifications about new Telegram messages to clients.</item-3>
+    <item-4>Replacing or removing the existing one-shot stdio / master / client modes; they must remain for backward compatibility and as a fallback when the daemon is down.</item-4>
+  </NonGoals>
+
+  <Constraints>
+    <constraint-1>Authentication boundary stays the ssh key; no public TCP port is opened.</constraint-1>
+    <constraint-2>The UNIX socket is owned by root (or the daemon service user) and is never published off-host.</constraint-2>
+    <constraint-3>Telegram secrets (TELEGRAM_API_HASH etc.) move to a systemd EnvironmentFile on the server and are removed from the client-side ssh command in ~/.claude.json.</constraint-3>
+    <constraint-4>Exactly one GramJS TelegramClient per daemon process / per session file; concurrent use of one session causes AUTH_KEY_DUPLICATED.</constraint-4>
+    <constraint-5>stdout per connection carries only the MCP JSON-RPC stream; logs go to stderr/file only.</constraint-5>
+    <constraint-6>Change must stay backward compatible: existing stdio/master/client modes untouched; client-side rollback is a one-line revert of the ssh command.</constraint-6>
+  </Constraints>
+
+  <Risks>
+    <risk-1>Orphaned remote processes holding the Telegram session after an ssh drop (worsened by ssh -T without a PTY). A persistent daemon decoupled from any client stdio should remove this; verify clean teardown on client disconnect.</risk-1>
+    <risk-2>Reconnect storms if many clients reconnect at once after a daemon restart.</risk-2>
+    <risk-3>Shared mutable state across concurrent sessions could require a serialization queue over GramJS; the existing GlobalLock + per-socket FIFO already addresses much of this and must be preserved.</risk-3>
+    <risk-4>Session file single-writer assumption: a stray legacy one-shot/master process started against the same session file would still cause AUTH_KEY_DUPLICATED; the PID lock must arbitrate ownership in favour of the daemon.</risk-4>
+  </Risks>
+
+  <OpenQuestions>
+    <question-1>Spec proposed ssh -&gt; socat -&gt; socket. Analysis shows the existing client mode already bridges ssh-stdio to the IPC socket, so socat may be unnecessary; decide whether to reuse client mode (preferred) or add socat.</question-1>
+    <question-2>Is an additional serialization queue over GramJS needed beyond the existing GlobalLock + per-socket FIFO?</question-2>
+    <question-3>Daemon as a systemd unit vs a container from the existing Dockerfile (systemd simpler for one VPS).</question-3>
+    <question-4>Whether the persistent daemon reuses runMaster() with a no-stdio flag or gets a dedicated runServe() entrypoint.</question-4>
+  </OpenQuestions>
+</RequirementsAnalysis>

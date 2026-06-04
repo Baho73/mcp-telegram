@@ -1,0 +1,65 @@
+<TechnologyStack VERSION="0.2.0">
+  <Runtime>Node.js >=20 (ESM, package.json "type": "module")</Runtime>
+  <Language>TypeScript ^6.0.3</Language>
+  <Framework>@modelcontextprotocol/sdk ^1.29.0 (MCP server, StdioServerTransport)</Framework>
+
+  <Dependencies>
+    <dep name="@modelcontextprotocol/sdk" version="^1.29.0" purpose="MCP server runtime and stdio transport" />
+    <dep name="telegram" version="^2.26.22" purpose="GramJS — MTProto client, the single Telegram connection" />
+    <dep name="big-integer" version="^1.6.52" purpose="Big integer math required by GramJS (direct dep pinned in v1.36.1)" />
+    <dep name="zod" version="^4.4.3" purpose="Tool input schema validation" />
+    <dep name="dotenv" version="^17.4.2" purpose="Local env loading" />
+    <dep name="qrcode" version="^1.5.4" purpose="QR login rendering (qr-login-cli)" />
+  </Dependencies>
+
+  <VersionConstraints>
+    <constraint lib="telegram" min="2.26.22" max="2.x" reason="GramJS API surface (TelegramClient options like useWSS, proxy/ProxyInterface) targeted by telegram-client.ts" />
+    <constraint lib="@modelcontextprotocol/sdk" min="1.29.0" max="1.x" reason="Server/StdioServerTransport API used by master/index" />
+    <constraint lib="zod" min="4.0.0" max="4.x" reason="Tool schemas authored against zod v4" />
+  </VersionConstraints>
+
+  <Tooling>
+    <tool name="workspace" value="npm" version="bundled with Node" />
+    <tool name="compiler" value="tsc (typescript)" version="^6.0.3" />
+    <tool name="runner-dev" value="tsx" version="^4.21.0" />
+    <tool name="linter" value="biome" version="^2.4.14" />
+    <tool name="formatter" value="biome format" version="^2.4.14" />
+    <tool name="test-runner" value="node:test via tsx" version="tsx ^4.21.0" />
+    <tool name="coverage" value="c8" version="^11.0.0" />
+    <tool name="docs" value="vitepress" version="^1.6.4" />
+  </Tooling>
+
+  <Testing>
+    <module-level>
+      <command>npm test -- src/__tests__/&lt;name&gt;.test.ts</command>
+      <command-actual>tsx --test src/__tests__/&lt;name&gt;.test.ts</command-actual>
+      <focus>Fast deterministic unit/contract checks; GramJS and IPC are faked/stubbed (see src/__tests__/tools/shared.test.ts and ipc-*.test.ts).</focus>
+    </module-level>
+    <wave-level>
+      <command>tsx --test src/__tests__/ipc-*.test.ts src/__tests__/runclient-integration.test.ts</command>
+      <focus>IPC protocol + master/client wiring touched by a wave.</focus>
+    </wave-level>
+    <phase-level>
+      <command>npm test</command>
+      <command-actual>tsx --test 'src/**/*.test.ts'</command-actual>
+      <command-typecheck>npm run typecheck (tsc --noEmit)</command-typecheck>
+      <command-lint>npm run lint (biome check src/)</command-lint>
+      <focus>Full suite + typecheck + biome before declaring a phase done.</focus>
+    </phase-level>
+    <mocking-policy>Prefer narrow fakes/stubs for GramJS TelegramClient and IPC sockets over broad monkey-patching. Tests must not hit the real Telegram network.</mocking-policy>
+  </Testing>
+
+  <Observability>
+    <logger>console.error to stderr with a "[mcp-telegram]" prefix; no structured logger yet. stdout is reserved for the MCP JSON-RPC stream and MUST NOT carry logs.</logger>
+    <log-format>[mcp-telegram] message (current). Target GRACE convention: [Module][function][BLOCK_NAME] message.</log-format>
+    <required-fields>none enforced yet; correlationId/sessionId to be introduced with the shared-daemon work.</required-fields>
+    <redaction>Never log auth_key, session strings, TELEGRAM_API_HASH, proxy credentials, or message contents at info level.</redaction>
+    <known-blindspots>SSH client uses LogLevel=QUIET and the remote command appends 2>/dev/null, discarding remote stderr. This hid the connectivity outage diagnosed on 2026-05-31. Reducing this blindness is an explicit goal of the shared-daemon spec.</known-blindspots>
+  </Observability>
+
+  <DeliveryShape>
+    <shape>Single npm package "@overpod/mcp-telegram"; entrypoint dist/cli.js (bin "mcp-telegram"). Built with tsc to dist/. Distributed via npm and as a prebuilt tarball.</shape>
+    <deployment>Production instance runs on a VPS (root@5.42.117.167) and is reached by Claude Code over SSH stdio. Telegram is blocked at the VPS provider; reachability is provided by an AmneziaWG split-tunnel (interface awg0) routing only Telegram CIDRs.</deployment>
+    <architecture>Master/IPC: a master process opens the single GramJS TelegramClient on TELEGRAM_SESSION_PATH and exposes an IPC socket; tool processes proxy calls over IPC. One auth_key per session file — concurrent processes on the same session cause AUTH_KEY_DUPLICATED.</architecture>
+  </DeliveryShape>
+</TechnologyStack>

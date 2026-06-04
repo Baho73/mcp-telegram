@@ -1,0 +1,165 @@
+<KnowledgeGraph>
+  <Project NAME="mcp-telegram (overpod fork)" VERSION="0.2.0">
+    <keywords>mcp, mcp-server, model-context-protocol, telegram, gramjs, mtproto, userbot, claude, ai-tools</keywords>
+    <annotation>MCP server for a Telegram userbot built on GramJS/MTProto: messages, media, reactions, polls, stories, groups, stars and more. Runs over stdio; on the VPS it is launched via SSH. Master/IPC architecture: a master process owns the single Telegram (auth_key) connection and serializes tool calls through an IPC socket. A persistent serve (daemon) mode is being added so one account can serve many concurrent clients.</annotation>
+
+    <Modules>
+      <M-IPC-PROTO NAME="IpcProtocol" TYPE="UTILITY" STATUS="implemented">
+        <purpose>Define and (de)serialize newline-delimited JSON IPC messages between client and daemon.</purpose>
+        <path>src/ipc-protocol.ts</path>
+        <depends>none</depends>
+        <verification-ref>V-M-IPC-PROTO</verification-ref>
+        <annotations>
+          <fn-encodeMessage PURPOSE="Serialize an IpcMessage to a framed line" />
+          <fn-parseMessages PURPOSE="Parse and validate framed lines from a buffer" />
+          <type-IpcMessage PURPOSE="Union of tool/login IPC message shapes" />
+        </annotations>
+      </M-IPC-PROTO>
+
+      <M-LOCK NAME="Lock" TYPE="DATA_LAYER" STATUS="implemented">
+        <purpose>PID lock arbitrating single connection ownership and resolution of the IPC socket path.</purpose>
+        <path>src/lock.ts</path>
+        <depends>none</depends>
+        <verification-ref>V-M-LOCK</verification-ref>
+        <annotations>
+          <fn-tryAcquireLock PURPOSE="Atomically claim owner role via O_EXCL on daemon.lock" />
+          <fn-releaseLock PURPOSE="Release the PID lock" />
+          <fn-releaseSocket PURPOSE="Unlink the IPC socket" />
+          <fn-socketPath PURPOSE="Resolve daemon.sock from session dir" />
+          <fn-lockPath PURPOSE="Resolve daemon.lock path" />
+        </annotations>
+      </M-LOCK>
+
+      <M-GLOBAL-LOCK NAME="GlobalLock" TYPE="UTILITY" STATUS="implemented">
+        <purpose>FIFO async mutex serializing tool calls and QR login against the single Telegram client.</purpose>
+        <path>src/global-lock.ts</path>
+        <depends>none</depends>
+        <verification-ref>V-M-GLOBAL-LOCK</verification-ref>
+        <annotations>
+          <class-GlobalLock PURPOSE="FIFO mutex (run/withLock)" />
+        </annotations>
+      </M-GLOBAL-LOCK>
+
+      <M-TOOLS-SHARED NAME="ToolsShared" TYPE="UTILITY" STATUS="implemented">
+        <purpose>Shared tool helpers: response shaping, annotation hints, connection guard, path safety.</purpose>
+        <path>src/tools/shared.ts</path>
+        <depends>none</depends>
+        <verification-ref>V-M-TOOLS-SHARED</verification-ref>
+        <annotations>
+          <fn-ok PURPOSE="Success tool response" />
+          <fn-fail PURPOSE="Error tool response" />
+          <fn-requireConnection PURPOSE="Guard that Telegram is connected" />
+          <fn-isSafeAbsolutePath PURPOSE="Validate media file paths" />
+          <export-READ_ONLY PURPOSE="Annotation hint constant" />
+          <export-WRITE PURPOSE="Annotation hint constant" />
+          <export-DESTRUCTIVE PURPOSE="Annotation hint constant" />
+        </annotations>
+      </M-TOOLS-SHARED>
+
+      <M-TELEGRAM NAME="TelegramService" TYPE="CORE_LOGIC" STATUS="implemented">
+        <purpose>Own the single GramJS TelegramClient: connect, persist session, QR login, and all Telegram operations.</purpose>
+        <path>src/telegram-client.ts</path>
+        <depends>M-GLOBAL-LOCK</depends>
+        <verification-ref>V-M-TELEGRAM</verification-ref>
+        <annotations>
+          <class-TelegramService PURPOSE="GramJS wrapper: connect/getMe/sendMessage/media/reactions/login/etc." />
+        </annotations>
+      </M-TELEGRAM>
+
+      <M-IPC-CLIENT NAME="IpcClient" TYPE="INTEGRATION" STATUS="implemented">
+        <purpose>Client-side IPC: connect to daemon.sock with retries and issue tool/login request-response calls.</purpose>
+        <path>src/ipc.ts</path>
+        <depends>M-IPC-PROTO</depends>
+        <verification-ref>V-M-IPC-CLIENT</verification-ref>
+        <annotations>
+          <class-IpcClient PURPOSE="connect(), call(tool,args), login over IPC" />
+        </annotations>
+      </M-IPC-CLIENT>
+
+      <M-TOOLS NAME="Tools" TYPE="INTEGRATION" STATUS="implemented">
+        <purpose>Register all Telegram tool categories on an MCP Server registry, delegating to TelegramService.</purpose>
+        <path>src/tools/index.ts</path>
+        <depends>M-TELEGRAM, M-TOOLS-SHARED</depends>
+        <verification-ref>V-M-TOOLS</verification-ref>
+        <annotations>
+          <fn-registerTools PURPOSE="Register all tool categories on a server registry" />
+        </annotations>
+      </M-TOOLS>
+
+      <M-MASTER NAME="Master" TYPE="CORE_LOGIC" STATUS="implemented">
+        <purpose>Connection-owner mode: connect Telegram, listen on daemon.sock, dispatch IPC per client, and serve its own window over stdio.</purpose>
+        <path>src/master.ts</path>
+        <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO</depends>
+        <verification-ref>V-M-MASTER</verification-ref>
+        <annotations>
+          <fn-runMaster PURPOSE="Run the owner+stdio process" />
+        </annotations>
+      </M-MASTER>
+
+      <M-CLIENT NAME="Client" TYPE="CORE_LOGIC" STATUS="implemented">
+        <purpose>Per-window MCP server on stdio whose tool handlers proxy to the owner over IPC (the ssh-stdio to IPC bridge).</purpose>
+        <path>src/client.ts</path>
+        <depends>M-IPC-CLIENT, M-TOOLS, M-TELEGRAM</depends>
+        <verification-ref>V-M-CLIENT</verification-ref>
+        <annotations>
+          <fn-runClient PURPOSE="Run a stdio MCP server proxying tools via IpcClient" />
+        </annotations>
+      </M-CLIENT>
+
+      <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" STATUS="planned">
+        <purpose>Persistent daemon owning the single connection and serving many concurrent IPC clients, with no stdio and no stdin-exit; runs under systemd until SIGTERM.</purpose>
+        <path>src/serve.ts</path>
+        <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO, M-MASTER</depends>
+        <verification-ref>V-M-SERVE</verification-ref>
+        <annotations>
+          <fn-runServe PURPOSE="Run the headless persistent daemon (connection owner, no stdio)" />
+        </annotations>
+      </M-SERVE>
+
+      <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" STATUS="partial">
+        <purpose>Process entrypoint: load env and select mode (serve | master | client).</purpose>
+        <path>src/index.ts</path>
+        <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE</depends>
+        <verification-ref>V-M-DISPATCH</verification-ref>
+        <annotations>
+          <fn-main PURPOSE="Entrypoint dispatch across serve/master/client" />
+        </annotations>
+      </M-DISPATCH>
+
+      <M-ENTRY NAME="Cli" TYPE="ENTRY_POINT" STATUS="implemented">
+        <purpose>bin shim: dispatch `login` to the QR-login CLI, otherwise import the main entrypoint.</purpose>
+        <path>src/cli.ts</path>
+        <depends>M-DISPATCH</depends>
+        <verification-ref>V-M-ENTRY</verification-ref>
+        <annotations>
+          <export-default PURPOSE="CLI dispatch shim (dist/cli.js)" />
+        </annotations>
+      </M-ENTRY>
+
+      <CrossLink from="M-ENTRY" to="M-DISPATCH" relation="imports entrypoint" />
+      <CrossLink from="M-DISPATCH" to="M-LOCK" relation="selects mode via lock" />
+      <CrossLink from="M-DISPATCH" to="M-MASTER" relation="runs in owner mode" />
+      <CrossLink from="M-DISPATCH" to="M-CLIENT" relation="runs in client mode" />
+      <CrossLink from="M-DISPATCH" to="M-SERVE" relation="runs in daemon mode" />
+      <CrossLink from="M-MASTER" to="M-TELEGRAM" relation="owns the single client" />
+      <CrossLink from="M-MASTER" to="M-TOOLS" relation="registers tools for IPC dispatch" />
+      <CrossLink from="M-MASTER" to="M-LOCK" relation="holds ownership lock" />
+      <CrossLink from="M-MASTER" to="M-GLOBAL-LOCK" relation="serializes calls" />
+      <CrossLink from="M-MASTER" to="M-IPC-PROTO" relation="frames IPC messages" />
+      <CrossLink from="M-SERVE" to="M-MASTER" relation="reuses owner core" />
+      <CrossLink from="M-SERVE" to="M-TELEGRAM" relation="owns the single client" />
+      <CrossLink from="M-SERVE" to="M-TOOLS" relation="uses tool registry as IPC dispatch table" />
+      <CrossLink from="M-SERVE" to="M-LOCK" relation="holds ownership lock at boot" />
+      <CrossLink from="M-SERVE" to="M-GLOBAL-LOCK" relation="serializes calls" />
+      <CrossLink from="M-SERVE" to="M-IPC-PROTO" relation="frames IPC messages" />
+      <CrossLink from="M-CLIENT" to="M-IPC-CLIENT" relation="proxies tools over IPC" />
+      <CrossLink from="M-CLIENT" to="M-TOOLS" relation="registers tool schemas" />
+      <CrossLink from="M-CLIENT" to="M-TELEGRAM" relation="constructs dummy service for schema" />
+      <CrossLink from="M-IPC-CLIENT" to="M-IPC-PROTO" relation="encodes/decodes messages" />
+      <CrossLink from="M-TOOLS" to="M-TELEGRAM" relation="delegates operations" />
+      <CrossLink from="M-TOOLS" to="M-TOOLS-SHARED" relation="uses helpers" />
+      <CrossLink from="M-TELEGRAM" to="M-GLOBAL-LOCK" relation="serializes relogin" />
+    </Modules>
+
+  </Project>
+</KnowledgeGraph>

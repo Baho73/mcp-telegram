@@ -1,0 +1,294 @@
+<DevelopmentPlan VERSION="0.2.0">
+  <ArchitectureNotes>
+    <objective>Let one Telegram account serve multiple concurrent MCP clients (Claude Code windows) without AUTH_KEY_DUPLICATED, by adding a persistent daemon (serve mode) that owns the single connection and is decoupled from any client stdio.</objective>
+    <non-goal>No socat bridge, no socket-based MCP transport, no per-connection MCP Server. The existing client.ts already bridges ssh-stdio to the IPC socket; reuse it.</non-goal>
+    <decision>Approved 2026-06-04: variant "serve mode, no socat". The daemon reuses master.ts internals (TelegramService + IPC server + GlobalLock) minus the StdioServerTransport and stdin coupling.</decision>
+    <risk-1>Replacing the stale global mcp-telegram@1.18.0 on the VPS with a build of this fork; session-file compatibility must hold.</risk-1>
+    <risk-2>A stray legacy one-shot/master process on the same session file still risks AUTH_KEY_DUPLICATED; the PID lock must keep daemon ownership authoritative.</risk-2>
+  </ArchitectureNotes>
+
+  <Modules>
+    <M-IPC-PROTO NAME="IpcProtocol" TYPE="UTILITY" LAYER="0" ORDER="1" STATUS="implemented">
+      <contract>
+        <purpose>Define and (de)serialize newline-delimited JSON IPC messages exchanged between client and daemon.</purpose>
+        <inputs><param name="buffer" type="string" /></inputs>
+        <outputs><param name="messages" type="IpcMessage[]" /></outputs>
+        <errors><error code="MALFORMED_IPC_MESSAGE" /></errors>
+      </contract>
+      <interface>
+        <export-encodeMessage PURPOSE="Serialize an IpcMessage to a framed line" />
+        <export-parseMessages PURPOSE="Parse and validate framed lines from a buffer" />
+      </interface>
+      <depends>none</depends>
+      <target><source>src/ipc-protocol.ts</source><tests>src/__tests__/ipc-protocol.test.ts</tests></target>
+      <observability><log-prefix>[ipc-protocol]</log-prefix><critical-block>BLOCK_PARSE_MESSAGES</critical-block></observability>
+      <verification-ref>V-M-IPC-PROTO</verification-ref>
+      <notes><note-1>Reused unchanged; daemon and client both depend on it.</note-1></notes>
+    </M-IPC-PROTO>
+
+    <M-LOCK NAME="Lock" TYPE="DATA_LAYER" LAYER="0" ORDER="2" STATUS="implemented">
+      <contract>
+        <purpose>Arbitrate single ownership of the Telegram connection via a PID lock file and resolve the IPC socket path from the session dir.</purpose>
+        <inputs><param name="env.TELEGRAM_SESSION_PATH" type="string?" /></inputs>
+        <outputs><param name="acquired" type="boolean" /><param name="socketPath" type="string" /></outputs>
+        <errors><error code="LOCK_HELD_BY_LIVE_PID" /></errors>
+      </contract>
+      <interface>
+        <export-tryAcquireLock PURPOSE="Atomically claim master/daemon ownership (O_EXCL on daemon.lock)" />
+        <export-releaseLock PURPOSE="Release the PID lock" />
+        <export-releaseSocket PURPOSE="Unlink the IPC socket" />
+        <export-socketPath PURPOSE="Resolve daemon.sock path from session dir" />
+        <export-lockPath PURPOSE="Resolve daemon.lock path" />
+      </interface>
+      <depends>none</depends>
+      <target><source>src/lock.ts</source><tests>src/__tests__/lock.test.ts</tests></target>
+      <observability><log-prefix>[lock]</log-prefix><critical-block>BLOCK_ACQUIRE</critical-block></observability>
+      <verification-ref>V-M-LOCK</verification-ref>
+      <notes><note-1>serve mode must acquire this lock at boot so every ssh process becomes a client.</note-1></notes>
+    </M-LOCK>
+
+    <M-GLOBAL-LOCK NAME="GlobalLock" TYPE="UTILITY" LAYER="0" ORDER="3" STATUS="implemented">
+      <contract>
+        <purpose>FIFO mutex that serializes tool calls and QR-login against the single Telegram client to avoid concurrent relogin / AUTH_KEY_DUPLICATED.</purpose>
+        <inputs><param name="task" type="() =&gt; Promise&lt;T&gt;" /></inputs>
+        <outputs><param name="result" type="Promise&lt;T&gt;" /></outputs>
+        <errors><error code="none" /></errors>
+      </contract>
+      <interface><export-GlobalLock PURPOSE="FIFO async mutex (run/withLock)" /></interface>
+      <depends>none</depends>
+      <target><source>src/global-lock.ts</source><tests>src/__tests__/global-lock.test.ts</tests></target>
+      <observability><log-prefix>[global-lock]</log-prefix><critical-block>BLOCK_ENQUEUE</critical-block></observability>
+      <verification-ref>V-M-GLOBAL-LOCK</verification-ref>
+      <notes><note-1>Preserved as-is; the serialization guarantee underpins multi-client safety.</note-1></notes>
+    </M-GLOBAL-LOCK>
+
+    <M-TOOLS-SHARED NAME="ToolsShared" TYPE="UTILITY" LAYER="0" ORDER="4" STATUS="implemented">
+      <contract>
+        <purpose>Shared tool helpers: response shaping (ok/fail), annotation hints (READ_ONLY/WRITE/DESTRUCTIVE), connection guard, and path safety.</purpose>
+        <inputs><param name="varies" type="unknown" /></inputs>
+        <outputs><param name="ToolResponse" type="object" /></outputs>
+        <errors><error code="NOT_CONNECTED" /><error code="UNSAFE_PATH" /></errors>
+      </contract>
+      <interface>
+        <export-ok PURPOSE="Success tool response" />
+        <export-fail PURPOSE="Error tool response" />
+        <export-requireConnection PURPOSE="Guard that Telegram is connected" />
+        <export-isSafeAbsolutePath PURPOSE="Validate file paths for media tools" />
+      </interface>
+      <depends>none</depends>
+      <target><source>src/tools/shared.ts</source><tests>src/__tests__/tools/shared.test.ts</tests></target>
+      <observability><log-prefix>[tools]</log-prefix><critical-block>BLOCK_REQUIRE_CONNECTION</critical-block></observability>
+      <verification-ref>V-M-TOOLS-SHARED</verification-ref>
+      <notes><note-1>No change expected.</note-1></notes>
+    </M-TOOLS-SHARED>
+
+    <M-TELEGRAM NAME="TelegramService" TYPE="CORE_LOGIC" LAYER="1" ORDER="1" STATUS="implemented">
+      <contract>
+        <purpose>Own the single GramJS TelegramClient: connect (with proxy/WSS options), persist session, QR login, and expose all Telegram operations used by tools.</purpose>
+        <inputs><param name="apiId" type="number" /><param name="apiHash" type="string" /><param name="env.TELEGRAM_SESSION_PATH" type="string?" /></inputs>
+        <outputs><param name="service" type="TelegramService" /></outputs>
+        <errors><error code="AUTH_KEY_DUPLICATED" /><error code="TIMEOUT_CONNECT" /><error code="NOT_AUTHORIZED" /></errors>
+      </contract>
+      <interface>
+        <export-TelegramService PURPOSE="GramJS wrapper: connect, getMe, sendMessage, media, reactions, login, etc." />
+      </interface>
+      <depends>M-GLOBAL-LOCK</depends>
+      <target><source>src/telegram-client.ts</source><tests>src/__tests__/runclient-integration.test.ts</tests></target>
+      <observability><log-prefix>[telegram]</log-prefix><critical-block>BLOCK_TG_CONNECT</critical-block></observability>
+      <verification-ref>V-M-TELEGRAM</verification-ref>
+      <notes><note-1>Phase 2 folds in the uncommitted 15s connect-timeout + graceful disconnect.</note-1></notes>
+    </M-TELEGRAM>
+
+    <M-IPC-CLIENT NAME="IpcClient" TYPE="INTEGRATION" LAYER="1" ORDER="2" STATUS="implemented">
+      <contract>
+        <purpose>Client-side IPC: connect to daemon.sock with retries and issue request/response tool and login calls.</purpose>
+        <inputs><param name="socketPath" type="string" /><param name="tool" type="string" /><param name="args" type="object" /></inputs>
+        <outputs><param name="result" type="Promise&lt;ToolResponse&gt;" /></outputs>
+        <errors><error code="IPC_CONNECT_TIMEOUT" /><error code="IPC_BACKEND_GONE" /></errors>
+      </contract>
+      <interface><export-IpcClient PURPOSE="connect(), call(tool,args), login flow over IPC" /></interface>
+      <depends>M-IPC-PROTO</depends>
+      <target><source>src/ipc.ts</source><tests>src/__tests__/ipc-client.test.ts</tests></target>
+      <observability><log-prefix>[ipc-client]</log-prefix><critical-block>BLOCK_CONNECT</critical-block></observability>
+      <verification-ref>V-M-IPC-CLIENT</verification-ref>
+      <notes><note-1>Verify it connects to a daemon-owned socket exactly as it does to a master-owned one.</note-1></notes>
+    </M-IPC-CLIENT>
+
+    <M-TOOLS NAME="Tools" TYPE="INTEGRATION" LAYER="1" ORDER="3" STATUS="implemented">
+      <contract>
+        <purpose>Register all Telegram tool categories on an MCP Server-like registry, each delegating to TelegramService.</purpose>
+        <inputs><param name="server" type="McpServer" /><param name="telegram" type="TelegramService" /></inputs>
+        <outputs><param name="void" type="void" /></outputs>
+        <errors><error code="none" /></errors>
+      </contract>
+      <interface><export-registerTools PURPOSE="Register all tool categories (auth, messages, chats, media, ...) on a server registry" /></interface>
+      <depends>M-TELEGRAM, M-TOOLS-SHARED</depends>
+      <target><source>src/tools/index.ts</source><tests>src/__tests__/tools/shared.test.ts</tests></target>
+      <observability><log-prefix>[tools]</log-prefix><critical-block>BLOCK_REGISTER</critical-block></observability>
+      <verification-ref>V-M-TOOLS</verification-ref>
+      <notes><note-1>serve mode uses the registry only as an IPC dispatch table; no stdio transport attached.</note-1></notes>
+    </M-TOOLS>
+
+    <M-MASTER NAME="Master" TYPE="CORE_LOGIC" LAYER="2" ORDER="1" STATUS="implemented">
+      <contract>
+        <purpose>Current connection-owner mode: connect Telegram, register tools, listen on daemon.sock, dispatch IPC tool/login per client, AND serve its own window over stdio.</purpose>
+        <inputs><param name="apiId" type="number" /><param name="apiHash" type="string" /><param name="version" type="string" /></inputs>
+        <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
+        <errors><error code="SOCKET_LISTEN_FAILED" /></errors>
+      </contract>
+      <interface><export-runMaster PURPOSE="Run the owner+stdio process" /></interface>
+      <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO</depends>
+      <target><source>src/master.ts</source><tests>src/__tests__/ipc-master.test.ts</tests></target>
+      <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_HANDLE_CLIENT</critical-block></observability>
+      <verification-ref>V-M-MASTER</verification-ref>
+      <notes><note-1>Phase 2 extracts the owner core (connect + socket + IPC dispatch) so serve and master share it; master keeps stdio + stdin-exit, serve drops them.</note-1></notes>
+    </M-MASTER>
+
+    <M-CLIENT NAME="Client" TYPE="CORE_LOGIC" LAYER="2" ORDER="2" STATUS="implemented">
+      <contract>
+        <purpose>Per-window MCP server on stdio whose tool handlers proxy to the owner over IPC.</purpose>
+        <inputs><param name="version" type="string" /></inputs>
+        <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
+        <errors><error code="IPC_BACKEND_GONE" /></errors>
+      </contract>
+      <interface><export-runClient PURPOSE="Run a stdio MCP server that proxies tools via IpcClient" /></interface>
+      <depends>M-IPC-CLIENT, M-TOOLS, M-TELEGRAM</depends>
+      <target><source>src/client.ts</source><tests>src/__tests__/wire-ipc-proxies.test.ts</tests></target>
+      <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_WIRE_PROXIES</critical-block></observability>
+      <verification-ref>V-M-CLIENT</verification-ref>
+      <notes><note-1>This IS the ssh-stdio to IPC bridge that makes socat unnecessary.</note-1></notes>
+    </M-CLIENT>
+
+    <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" LAYER="2" ORDER="3" STATUS="planned">
+      <contract>
+        <purpose>Persistent daemon: acquire the lock, connect the single TelegramService, build the tool registry, listen on daemon.sock and dispatch IPC for many concurrent clients, with NO StdioServerTransport and NO stdin-exit; logs to stderr/journald and runs until SIGTERM.</purpose>
+        <inputs><param name="apiId" type="number" /><param name="apiHash" type="string" /><param name="version" type="string" /><param name="env.TELEGRAM_SESSION_PATH" type="string" /></inputs>
+        <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
+        <errors><error code="LOCK_HELD_BY_LIVE_PID" /><error code="SOCKET_LISTEN_FAILED" /><error code="TG_CONNECT_FAILED" /></errors>
+      </contract>
+      <interface><export-runServe PURPOSE="Run the headless persistent daemon (connection owner, no stdio)" /></interface>
+      <depends>M-TELEGRAM, M-TOOLS, M-LOCK, M-GLOBAL-LOCK, M-IPC-PROTO, M-MASTER</depends>
+      <target><source>src/serve.ts</source><tests>src/__tests__/serve.test.ts</tests></target>
+      <observability><log-prefix>[serve]</log-prefix><critical-block>BLOCK_ACCEPT</critical-block></observability>
+      <verification-ref>V-M-SERVE</verification-ref>
+      <notes><note-1>Reuse the owner core extracted from M-MASTER; the only deltas are: no stdio transport, no process.stdin end handler, persistent lifecycle, structured logging, SIGTERM graceful disconnect.</note-1></notes>
+    </M-SERVE>
+
+    <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" LAYER="3" ORDER="1" STATUS="partial">
+      <contract>
+        <purpose>Process entrypoint: load env, then choose mode. New: if invoked as serve (arg/env), run the daemon; else keep lock-based master/client dispatch.</purpose>
+        <inputs><param name="argv" type="string[]" /><param name="env" type="object" /></inputs>
+        <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
+        <errors><error code="MISSING_API_CREDS" /></errors>
+      </contract>
+      <interface><export-main PURPOSE="Entrypoint dispatch (serve | master | client)" /></interface>
+      <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE</depends>
+      <target><source>src/index.ts</source><tests>src/__tests__/runclient-integration.test.ts</tests></target>
+      <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_SELECT_MODE</critical-block></observability>
+      <verification-ref>V-M-DISPATCH</verification-ref>
+      <notes><note-1>Phase 2 adds the serve branch; master/client branches stay untouched for fallback.</note-1></notes>
+    </M-DISPATCH>
+
+    <M-ENTRY NAME="Cli" TYPE="ENTRY_POINT" LAYER="3" ORDER="2" STATUS="implemented">
+      <contract>
+        <purpose>bin shim: dispatch `login` to the QR-login CLI, otherwise import the main entrypoint.</purpose>
+        <inputs><param name="argv" type="string[]" /></inputs>
+        <outputs><param name="void" type="void" /></outputs>
+        <errors><error code="none" /></errors>
+      </contract>
+      <interface><export-default PURPOSE="CLI dispatch shim (dist/cli.js)" /></interface>
+      <depends>M-DISPATCH</depends>
+      <target><source>src/cli.ts</source><tests>src/__tests__/manifest.test.ts</tests></target>
+      <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_DISPATCH_ARG</critical-block></observability>
+      <verification-ref>V-M-ENTRY</verification-ref>
+      <notes><note-1>May add a `serve` subcommand alias here for systemd ExecStart.</note-1></notes>
+    </M-ENTRY>
+  </Modules>
+
+  <DataFlow>
+    <DF-CONNECT NAME="ClientConnectsToDaemon" TRIGGER="A Claude window opens; ssh launches mcp-telegram on the VPS">
+      <step-1>index.ts loads env and calls tryAcquireLock(); the daemon already holds the lock, so this process becomes a client.</step-1>
+      <step-2>runClient() resolves socketPath() and IpcClient connects to daemon.sock (retry up to 5x).</step-2>
+      <step-3>The client starts its stdio MCP Server for the Claude window; the daemon validates the session and is ready.</step-3>
+      <evidence>[serve][handleClient][BLOCK_ACCEPT] on the daemon; client telegram-status returns connected=true.</evidence>
+    </DF-CONNECT>
+
+    <DF-TOOLCALL NAME="ToolCallProxiedToDaemon" TRIGGER="Claude invokes a telegram tool">
+      <step-1>Client tool handler calls IpcClient.call(tool, args) and writes an IPC tool message.</step-1>
+      <step-2>Daemon receives on that client's socket, enqueues on the per-socket FIFO and GlobalLock, dispatches to TelegramService via the tool registry.</step-2>
+      <step-3>Daemon writes the tool_response back on the SAME socket; the client returns it to its own JSON-RPC id space.</step-3>
+      <evidence>Response id matches request id on the originating connection; no cross-talk; [serve][dispatch][BLOCK_TOOL] logged with correlation.</evidence>
+    </DF-TOOLCALL>
+
+    <DF-DISCONNECT NAME="ClientDisconnect" TRIGGER="A client window closes or its ssh drops">
+      <step-1>The client socket emits end/close on the daemon.</step-1>
+      <step-2>Daemon tears down only that client's per-socket state; TelegramService and other clients are untouched.</step-2>
+      <evidence>[serve][handleClient][BLOCK_CLOSE] logged; other clients keep executing; daemon process alive.</evidence>
+    </DF-DISCONNECT>
+
+    <DF-RESTART NAME="DaemonRestart" TRIGGER="systemctl restart or crash">
+      <step-1>systemd restarts `mcp-telegram serve` (Restart=always); it re-acquires the lock and reconnects the single TelegramService.</step-1>
+      <step-2>Clients' IpcClient reconnects to the new socket on next call (or Claude respawns ssh).</step-2>
+      <evidence>Exactly one [serve][boot][BLOCK_TG_CONNECT] per daemon lifetime; clients recover without manual action.</evidence>
+    </DF-RESTART>
+  </DataFlow>
+
+  <ImplementationOrder>
+    <Phase-1 name="GraphAdoption" status="pending">
+      <goal>Bring the existing master/IPC/connection code under GRACE: contracts, graph, and verification reflect reality, with zero behaviour change.</goal>
+      <step-1 module="M-IPC-PROTO" status="pending" verification="V-M-IPC-PROTO">Confirm contract and existing tests; record in graph/verification.</step-1>
+      <step-2 module="M-LOCK" status="pending" verification="V-M-LOCK">Document lock/socket-path contract and ownership semantics.</step-2>
+      <step-3 module="M-GLOBAL-LOCK" status="pending" verification="V-M-GLOBAL-LOCK">Document FIFO serialization contract.</step-3>
+      <step-4 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Document the single-client ownership contract.</step-4>
+      <step-5 module="M-IPC-CLIENT" status="pending" verification="V-M-IPC-CLIENT">Document client IPC contract.</step-5>
+      <step-6 module="M-TOOLS" status="pending" verification="V-M-TOOLS">Document tool-registry contract.</step-6>
+      <step-7 module="M-MASTER" status="pending" verification="V-M-MASTER">Document owner-mode contract and mark the owner-core extraction point.</step-7>
+      <step-8 module="M-CLIENT" status="pending" verification="V-M-CLIENT">Document the ssh-stdio to IPC bridge contract.</step-8>
+      <step-9 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Document current dispatch.</step-9>
+      <checkpoint>
+        <condition-1>npm test (tsx --test) green and npm run typecheck clean — no behaviour change.</condition-1>
+        <condition-2>grace lint --path . returns 0 issues; every listed module exists in graph and plan with a V-M-xxx entry.</condition-2>
+        <condition-3>grace module find shows the adopted modules with correct paths.</condition-3>
+        <on-fail>Invoke grace-refresh to reconcile graph with code; do not proceed to Phase 2.</on-fail>
+      </checkpoint>
+    </Phase-1>
+
+    <Phase-2 name="ServeMode" status="pending">
+      <goal>Add the persistent daemon (serve) by extracting the owner core from master and reusing it without stdio; prove multi-client safety with tests.</goal>
+      <step-1 module="M-MASTER" status="pending" verification="V-M-MASTER">Extract the owner core (connect + socket listen + IPC dispatch + GlobalLock) into a shared function reused by master and serve.</step-1>
+      <step-2 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Fold in the 15s connect timeout and graceful disconnect (currently uncommitted) behind the owner core.</step-2>
+      <step-3 module="M-SERVE" status="pending" verification="V-M-SERVE">Implement runServe(): owner core + structured logging + SIGTERM graceful shutdown, no stdio, persistent lifecycle.</step-3>
+      <step-4 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Add the serve branch (serve arg / DAEMON=1); keep master/client fallback intact.</step-4>
+      <step-5 module="M-ENTRY" status="pending" verification="V-M-ENTRY">Optional: accept `mcp-telegram serve` subcommand for systemd ExecStart.</step-5>
+      <checkpoint>
+        <condition-1>New serve.test.ts: two concurrent in-process socket connections both complete initialize and a tool call (telegram-status) with no AUTH_KEY_DUPLICATED.</condition-1>
+        <condition-2>Closing one connection mid-flight does not affect the other; the daemon stays alive (DF-DISCONNECT).</condition-2>
+        <condition-3>npm test green, npm run typecheck clean, npm run lint clean, grace lint 0 issues.</condition-3>
+        <condition-4>Telegram network is faked in tests; no real MTProto traffic.</condition-4>
+        <on-fail>Use grace-fix with a failing test that reproduces the cross-talk or lifecycle bug before any patch.</on-fail>
+      </checkpoint>
+    </Phase-2>
+
+    <Phase-3 name="Deploy" status="pending">
+      <goal>Run the daemon on the VPS under systemd and switch clients to it, with observability restored and secrets moved server-side.</goal>
+      <step-1 module="M-SERVE" status="pending" verification="V-M-SERVE">Build this fork and install it on the VPS, replacing the stale global mcp-telegram@1.18.0.</step-1>
+      <step-2 module="M-SERVE" status="pending" verification="V-M-SERVE">Add packaging/mcp-telegram.service (Restart=always) + EnvironmentFile holding TELEGRAM_API_ID/HASH/SESSION_PATH; enable and start it.</step-2>
+      <step-3 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Update ~/.claude.json: keep ssh client launch, remove secrets from the inline command, set LogLevel=ERROR, drop 2&gt;/dev/null.</step-3>
+      <checkpoint>
+        <condition-1>UC-001: two Claude windows operate concurrently against one account, no AUTH_KEY_DUPLICATED in the daemon journal.</condition-1>
+        <condition-2>UC-002: closing one window leaves the other working.</condition-2>
+        <condition-3>UC-003: systemctl restart recovers transparently.</condition-3>
+        <condition-4>UC-005: daemon journal shows connect/disconnect, single TG connect, and any errors.</condition-4>
+        <on-fail>Roll back client command to the prior one-line ssh form; daemon can be stopped with systemctl; investigate via the now-visible journal.</on-fail>
+      </checkpoint>
+    </Phase-3>
+  </ImplementationOrder>
+
+  <ExecutionPolicy>
+    <default-profile>balanced</default-profile>
+    <controller-owns>docs/development-plan.xml, docs/knowledge-graph.xml, docs/verification-plan.xml, docs/operational-packets.xml</controller-owns>
+    <worker-owns>Only module source files and module-local tests inside the approved write scope.</worker-owns>
+    <test-command>npm test (tsx --test 'src/**/*.test.ts')</test-command>
+    <gate-commands>npm run typecheck; npm run lint; grace lint --path .</gate-commands>
+  </ExecutionPolicy>
+</DevelopmentPlan>
