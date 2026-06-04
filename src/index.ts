@@ -3,16 +3,16 @@
 // FILE: src/index.ts
 // VERSION: 1.0.0
 // START_MODULE_CONTRACT
-//   PURPOSE: Process entrypoint — load env, then select the run mode (currently: lock-based master vs client; serve mode added in Phase 2).
-//   SCOPE: Redirect stdout->stderr for MCP safety, validate API credentials, acquire the ownership lock, dispatch to runMaster or runClient.
-//   DEPENDS: M-LOCK, M-MASTER, M-CLIENT
+//   PURPOSE: Process entrypoint — load env, then select the run mode: serve (daemon), else lock-based master vs client.
+//   SCOPE: Redirect stdout->stderr for MCP safety, validate API credentials; dispatch to runServe (serve arg / MCP_TELEGRAM_DAEMON=1), or acquire the ownership lock and run master/client.
+//   DEPENDS: M-LOCK, M-MASTER, M-CLIENT, M-SERVE
 //   LINKS: M-DISPATCH
 //   ROLE: SCRIPT
 //   MAP_MODE: NONE
 // END_MODULE_CONTRACT
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change. Phase 2 will add the serve branch.
+//   LAST_CHANGE: v1.1.0 - Added the serve (daemon) dispatch branch (Phase 2); master/client fallback unchanged.
 // END_CHANGE_SUMMARY
 
 // Redirect console.log to stderr BEFORE any imports.
@@ -41,6 +41,15 @@ if (!API_ID || !API_HASH) {
 
 async function main() {
   // START_BLOCK_SELECT_MODE
+  // Persistent daemon mode: `mcp-telegram serve` or MCP_TELEGRAM_DAEMON=1.
+  // The daemon owns the connection with no stdio; every other process becomes a client.
+  if (process.argv[2] === "serve" || process.env.MCP_TELEGRAM_DAEMON === "1") {
+    console.error("[mcp-telegram] Starting in serve (daemon) mode");
+    const { runServe } = await import("./serve.js");
+    await runServe(API_ID, API_HASH as string, version);
+    return;
+  }
+
   const isMaster = tryAcquireLock();
 
   if (isMaster) {
