@@ -66,16 +66,6 @@
         </annotations>
       </M-TELEGRAM>
 
-      <M-IPC-CLIENT NAME="IpcClient" TYPE="INTEGRATION" STATUS="implemented">
-        <purpose>Client-side IPC: connect to daemon.sock with retries and issue tool/login request-response calls.</purpose>
-        <path>src/ipc.ts</path>
-        <depends>M-IPC-PROTO</depends>
-        <verification-ref>V-M-IPC-CLIENT</verification-ref>
-        <annotations>
-          <class-IpcClient PURPOSE="connect(), call(tool,args), login over IPC" />
-        </annotations>
-      </M-IPC-CLIENT>
-
       <M-TOOLS NAME="Tools" TYPE="INTEGRATION" STATUS="implemented">
         <purpose>Register all Telegram tool categories on an MCP Server registry, delegating to TelegramService.</purpose>
         <path>src/tools/index.ts</path>
@@ -99,10 +89,11 @@
       <M-CLIENT NAME="Client" TYPE="CORE_LOGIC" STATUS="implemented">
         <purpose>Per-window MCP server on stdio whose tool handlers proxy to the owner over IPC (the ssh-stdio to IPC bridge).</purpose>
         <path>src/client.ts</path>
-        <depends>M-IPC-CLIENT, M-TOOLS, M-TELEGRAM</depends>
+        <depends>M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM</depends>
         <verification-ref>V-M-CLIENT</verification-ref>
         <annotations>
           <fn-runClient PURPOSE="Run a stdio MCP server proxying tools via IpcClient" />
+          <class-IpcClient PURPOSE="Co-located client-side IPC: connect(), call(tool,args), loginFlow() over the Unix socket" />
         </annotations>
       </M-CLIENT>
 
@@ -152,10 +143,10 @@
       <CrossLink from="M-SERVE" to="M-LOCK" relation="holds ownership lock at boot" />
       <CrossLink from="M-SERVE" to="M-GLOBAL-LOCK" relation="serializes calls" />
       <CrossLink from="M-SERVE" to="M-IPC-PROTO" relation="frames IPC messages" />
-      <CrossLink from="M-CLIENT" to="M-IPC-CLIENT" relation="proxies tools over IPC" />
+      <CrossLink from="M-CLIENT" to="M-IPC-PROTO" relation="encodes/decodes IPC messages" />
+      <CrossLink from="M-CLIENT" to="M-LOCK" relation="resolves daemon.sock path" />
       <CrossLink from="M-CLIENT" to="M-TOOLS" relation="registers tool schemas" />
       <CrossLink from="M-CLIENT" to="M-TELEGRAM" relation="constructs dummy service for schema" />
-      <CrossLink from="M-IPC-CLIENT" to="M-IPC-PROTO" relation="encodes/decodes messages" />
       <CrossLink from="M-TOOLS" to="M-TELEGRAM" relation="delegates operations" />
       <CrossLink from="M-TOOLS" to="M-TOOLS-SHARED" relation="uses helpers" />
       <CrossLink from="M-TELEGRAM" to="M-GLOBAL-LOCK" relation="serializes relogin" />

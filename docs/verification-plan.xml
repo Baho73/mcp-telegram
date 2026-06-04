@@ -105,19 +105,6 @@
       <phase-follow-up>Full suite; GramJS faked, no real network.</phase-follow-up>
     </V-M-TELEGRAM>
 
-    <V-M-IPC-CLIENT MODULE="M-IPC-CLIENT" PRIORITY="high">
-      <test-files><file>src/__tests__/ipc-client.test.ts</file></test-files>
-      <module-checks><check-1>tsx --test src/__tests__/ipc-client.test.ts</check-1></module-checks>
-      <scenarios>
-        <scenario-1 kind="success">connect() reaches a daemon-owned socket and call() returns the tool response.</scenario-1>
-        <scenario-2 kind="failure">Backend gone mid-call surfaces IPC_BACKEND_GONE, not a hang.</scenario-2>
-      </scenarios>
-      <required-log-markers><marker-1>[ipc-client][connect][BLOCK_CONNECT]</marker-1></required-log-markers>
-      <required-trace-assertions><assertion-1>Response is matched to its request id.</assertion-1></required-trace-assertions>
-      <wave-follow-up>Verified against the new daemon socket.</wave-follow-up>
-      <phase-follow-up>Covered by full suite.</phase-follow-up>
-    </V-M-IPC-CLIENT>
-
     <V-M-TOOLS MODULE="M-TOOLS" PRIORITY="medium">
       <test-files><file>src/__tests__/manifest.test.ts</file><file>src/__tests__/wire-ipc-proxies.test.ts</file></test-files>
       <module-checks><check-1>tsx --test src/__tests__/manifest.test.ts</check-1></module-checks>
@@ -145,11 +132,12 @@
     </V-M-MASTER>
 
     <V-M-CLIENT MODULE="M-CLIENT" PRIORITY="high">
-      <test-files><file>src/__tests__/wire-ipc-proxies.test.ts</file><file>src/__tests__/runclient-integration.test.ts</file></test-files>
-      <module-checks><check-1>tsx --test src/__tests__/wire-ipc-proxies.test.ts</check-1></module-checks>
+      <test-files><file>src/__tests__/wire-ipc-proxies.test.ts</file><file>src/__tests__/runclient-integration.test.ts</file><file>src/__tests__/ipc-client.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/wire-ipc-proxies.test.ts src/__tests__/ipc-client.test.ts</check-1></module-checks>
       <scenarios>
         <scenario-1 kind="success">Each tool handler is rewired to proxy via IpcClient with identical schema.</scenario-1>
-        <scenario-2 kind="failure">Backend gone surfaces an error to the window, not a silent hang.</scenario-2>
+        <scenario-2 kind="success">Co-located IpcClient: connect() reaches a daemon-owned socket; call() matches response to request id.</scenario-2>
+        <scenario-3 kind="failure">Backend gone surfaces an error to the window, not a silent hang.</scenario-3>
       </scenarios>
       <required-log-markers><marker-1>[mcp-telegram][wireIpcProxies][BLOCK_WIRE_PROXIES]</marker-1></required-log-markers>
       <required-trace-assertions><assertion-1>Proxy preserves the originating JSON-RPC id space.</assertion-1></required-trace-assertions>

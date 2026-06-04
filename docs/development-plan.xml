@@ -99,21 +99,6 @@
       <notes><note-1>Phase 2 folds in the uncommitted 15s connect-timeout + graceful disconnect.</note-1></notes>
     </M-TELEGRAM>
 
-    <M-IPC-CLIENT NAME="IpcClient" TYPE="INTEGRATION" LAYER="1" ORDER="2" STATUS="implemented">
-      <contract>
-        <purpose>Client-side IPC: connect to daemon.sock with retries and issue request/response tool and login calls.</purpose>
-        <inputs><param name="socketPath" type="string" /><param name="tool" type="string" /><param name="args" type="object" /></inputs>
-        <outputs><param name="result" type="Promise&lt;ToolResponse&gt;" /></outputs>
-        <errors><error code="IPC_CONNECT_TIMEOUT" /><error code="IPC_BACKEND_GONE" /></errors>
-      </contract>
-      <interface><export-IpcClient PURPOSE="connect(), call(tool,args), login flow over IPC" /></interface>
-      <depends>M-IPC-PROTO</depends>
-      <target><source>src/ipc.ts</source><tests>src/__tests__/ipc-client.test.ts</tests></target>
-      <observability><log-prefix>[ipc-client]</log-prefix><critical-block>BLOCK_CONNECT</critical-block></observability>
-      <verification-ref>V-M-IPC-CLIENT</verification-ref>
-      <notes><note-1>Verify it connects to a daemon-owned socket exactly as it does to a master-owned one.</note-1></notes>
-    </M-IPC-CLIENT>
-
     <M-TOOLS NAME="Tools" TYPE="INTEGRATION" LAYER="1" ORDER="3" STATUS="implemented">
       <contract>
         <purpose>Register all Telegram tool categories on an MCP Server-like registry, each delegating to TelegramService.</purpose>
@@ -151,9 +136,12 @@
         <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
         <errors><error code="IPC_BACKEND_GONE" /></errors>
       </contract>
-      <interface><export-runClient PURPOSE="Run a stdio MCP server that proxies tools via IpcClient" /></interface>
-      <depends>M-IPC-CLIENT, M-TOOLS, M-TELEGRAM</depends>
-      <target><source>src/client.ts</source><tests>src/__tests__/wire-ipc-proxies.test.ts</tests></target>
+      <interface>
+        <export-runClient PURPOSE="Run a stdio MCP server that proxies tools via IpcClient" />
+        <export-IpcClient PURPOSE="Client-side IPC: connect to daemon.sock with retries, call(tool,args), loginFlow over IPC (co-located in client.ts)" />
+      </interface>
+      <depends>M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM</depends>
+      <target><source>src/client.ts</source><tests>src/__tests__/wire-ipc-proxies.test.ts, src/__tests__/ipc-client.test.ts</tests></target>
       <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_WIRE_PROXIES</critical-block></observability>
       <verification-ref>V-M-CLIENT</verification-ref>
       <notes><note-1>This IS the ssh-stdio to IPC bridge that makes socat unnecessary.</note-1></notes>
@@ -240,11 +228,10 @@
       <step-2 module="M-LOCK" status="pending" verification="V-M-LOCK">Document lock/socket-path contract and ownership semantics.</step-2>
       <step-3 module="M-GLOBAL-LOCK" status="pending" verification="V-M-GLOBAL-LOCK">Document FIFO serialization contract.</step-3>
       <step-4 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Document the single-client ownership contract.</step-4>
-      <step-5 module="M-IPC-CLIENT" status="pending" verification="V-M-IPC-CLIENT">Document client IPC contract.</step-5>
-      <step-6 module="M-TOOLS" status="pending" verification="V-M-TOOLS">Document tool-registry contract.</step-6>
-      <step-7 module="M-MASTER" status="pending" verification="V-M-MASTER">Document owner-mode contract and mark the owner-core extraction point.</step-7>
-      <step-8 module="M-CLIENT" status="pending" verification="V-M-CLIENT">Document the ssh-stdio to IPC bridge contract.</step-8>
-      <step-9 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Document current dispatch.</step-9>
+      <step-5 module="M-TOOLS" status="pending" verification="V-M-TOOLS">Document tool-registry contract.</step-5>
+      <step-6 module="M-MASTER" status="pending" verification="V-M-MASTER">Document owner-mode contract and mark the owner-core extraction point.</step-6>
+      <step-7 module="M-CLIENT" status="done" verification="V-M-CLIENT">Document the ssh-stdio to IPC bridge contract (includes the co-located IpcClient).</step-7>
+      <step-8 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Document current dispatch.</step-8>
       <checkpoint>
         <condition-1>npm test (tsx --test) green and npm run typecheck clean — no behaviour change.</condition-1>
         <condition-2>grace lint --path . returns 0 issues; every listed module exists in graph and plan with a V-M-xxx entry.</condition-2>
