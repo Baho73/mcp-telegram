@@ -1,5 +1,20 @@
 #!/usr/bin/env node
 
+// FILE: src/index.ts
+// VERSION: 1.0.0
+// START_MODULE_CONTRACT
+//   PURPOSE: Process entrypoint — load env, then select the run mode (currently: lock-based master vs client; serve mode added in Phase 2).
+//   SCOPE: Redirect stdout->stderr for MCP safety, validate API credentials, acquire the ownership lock, dispatch to runMaster or runClient.
+//   DEPENDS: M-LOCK, M-MASTER, M-CLIENT
+//   LINKS: M-DISPATCH
+//   ROLE: SCRIPT
+//   MAP_MODE: NONE
+// END_MODULE_CONTRACT
+//
+// START_CHANGE_SUMMARY
+//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change. Phase 2 will add the serve branch.
+// END_CHANGE_SUMMARY
+
 // Redirect console.log to stderr BEFORE any imports.
 // GramJS Logger uses console.log (stdout) which corrupts MCP JSON-RPC stream.
 console.log = (...args: unknown[]) => {
@@ -25,6 +40,7 @@ if (!API_ID || !API_HASH) {
 }
 
 async function main() {
+  // START_BLOCK_SELECT_MODE
   const isMaster = tryAcquireLock();
 
   if (isMaster) {
@@ -36,6 +52,7 @@ async function main() {
     const { runClient } = await import("./client.js");
     await runClient(API_ID, API_HASH as string, version);
   }
+  // END_BLOCK_SELECT_MODE
 }
 
 main().catch((err) => {
