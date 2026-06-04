@@ -1,0 +1,114 @@
+# Shared daemon (serve mode)
+
+By default each MCP client (each Claude Code window) launches its own `mcp-telegram`
+process, and each opens the **same** Telegram session file. Telegram allows only one
+live connection per session, so a second process evicts the first with
+`AUTH_KEY_DUPLICATED` — multiple windows end up fighting over the connection.
+
+**Serve mode** fixes this. One persistent daemon owns the single Telegram connection
+and listens on a Unix socket; every other process becomes a thin **client** that
+proxies tool calls to the daemon over that socket. Many windows then share one
+connection safely, and closing any window never tears the connection down.
+
+```
+window 1 ── ssh ─┐
+window 2 ── ssh ─┼─→  mcp-telegram (client) ──┐
+window 3 ── ssh ─┘                            │  Unix socket
+                                              ▼  /…/daemon.sock
+                              mcp-telegram serve (daemon, systemd)
+                                              │
+                                              ▼  single MTProto connection
+                                          Telegram
+```
+
+## How mode is selected
+
+`src/index.ts` dispatches at startup:
+
+- `mcp-telegram serve` (or env `MCP_TELEGRAM_DAEMON=1`) → **daemon** (`runServe`): owns the
+  connection, listens on the socket, no stdio attached, runs until `SIGTERM`.
+- otherwise it calls `tryAcquireLock()`:
+  - lock acquired → **master** (`runMaster`): owns the connection **and** serves the
+    launching window over stdio (legacy/fallback when no daemon is running).
+  - lock held by the daemon → **client** (`runClient`): serves its window over stdio and
+    proxies every tool call to the daemon via the IPC socket.
+
+The socket and lock live next to the session file: `dirname(TELEGRAM_SESSION_PATH)/daemon.sock`
+and `…/daemon.lock`.
+
+## Server setup (systemd)
+
+Templates ship in `packaging/`.
+
+```bash
+# 1. Build the daemon
+npm ci && npm run build           # produces dist/
+
+# 2. Secrets server-side (never in the client command)
+cp packaging/mcp-telegram.env.example /etc/mcp-telegram.env
+#   fill TELEGRAM_API_ID / TELEGRAM_API_HASH / TELEGRAM_SESSION_PATH
+chmod 600 /etc/mcp-telegram.env
+
+# 3. systemd unit (adjust the node + dist path in ExecStart)
+cp packaging/mcp-telegram.service /etc/systemd/system/mcp-telegram.service
+systemctl daemon-reload
+systemctl enable --now mcp-telegram
+
+# 4. Verify
+systemctl status mcp-telegram
+journalctl -u mcp-telegram -n 30 -o cat   # expect "[serve][boot][BLOCK_TG_CONNECT] connected as @…"
+```
+
+The session file must already be authenticated (run `npm run login` / QR login once before
+starting the daemon). The daemon loads it on boot; it never logs in interactively per request.
+
+## Client setup (Claude Code)
+
+Point the MCP server command at the same build; it becomes a client automatically because the
+daemon holds the lock. Over SSH:
+
+```jsonc
+// ~/.claude.json → mcpServers.telegram
+{
+  "command": "ssh",
+  "args": [
+    "-T", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR",
+    "root@<host>",
+    "TELEGRAM_SESSION_PATH=/root/.mcp-telegram/session node /path/to/dist/cli.js"
+  ]
+}
+```
+
+`TELEGRAM_SESSION_PATH` is required so the client resolves the daemon's socket path.
+Do **not** append `2>/dev/null` — it hides the `[serve]` / `[mcp-telegram]` diagnostics you
+need when something breaks.
+
+## Network note
+
+If the host cannot reach Telegram directly (some providers block the Telegram IP ranges), the
+daemon's single connection still needs a working route — e.g. an AmneziaWG split-tunnel that
+routes only the Telegram CIDRs. The daemon connects through whatever route the host has;
+serve mode does not change connectivity, only connection ownership.
+
+## Observability
+
+The daemon logs to stderr (captured by journald):
+
+- `[serve][boot][BLOCK_TG_CONNECT] connected as @…` — the single connection is up.
+- `[serve][handleClient][BLOCK_ACCEPT]` / `[BLOCK_CLOSE]` — a client connected / disconnected.
+
+A client disconnect tears down only that client's session; the daemon and other clients are
+untouched.
+
+## Rollback
+
+Serve mode is additive — the master/client and one-shot stdio modes are unchanged.
+
+```bash
+# client side: restore the previous command in ~/.claude.json (a one-line revert)
+# server side:
+systemctl disable --now mcp-telegram
+```
+
+With the daemon stopped, the next client to start acquires the lock and becomes a master again
+(legacy single-window behaviour).
