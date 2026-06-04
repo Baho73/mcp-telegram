@@ -222,16 +222,14 @@
   </DataFlow>
 
   <ImplementationOrder>
-    <Phase-1 name="GraphAdoption" status="pending">
-      <goal>Bring the existing master/IPC/connection code under GRACE: contracts, graph, and verification reflect reality, with zero behaviour change.</goal>
-      <step-1 module="M-IPC-PROTO" status="pending" verification="V-M-IPC-PROTO">Confirm contract and existing tests; record in graph/verification.</step-1>
-      <step-2 module="M-LOCK" status="pending" verification="V-M-LOCK">Document lock/socket-path contract and ownership semantics.</step-2>
-      <step-3 module="M-GLOBAL-LOCK" status="pending" verification="V-M-GLOBAL-LOCK">Document FIFO serialization contract.</step-3>
-      <step-4 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Document the single-client ownership contract.</step-4>
-      <step-5 module="M-TOOLS" status="pending" verification="V-M-TOOLS">Document tool-registry contract.</step-5>
-      <step-6 module="M-MASTER" status="pending" verification="V-M-MASTER">Document owner-mode contract and mark the owner-core extraction point.</step-6>
-      <step-7 module="M-CLIENT" status="done" verification="V-M-CLIENT">Document the ssh-stdio to IPC bridge contract (includes the co-located IpcClient).</step-7>
-      <step-8 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Document current dispatch.</step-8>
+    <Phase-1 name="GraphAdoption" status="done">
+      <goal>Bring the existing master/IPC/connection code under GRACE: contracts, graph, and verification reflect reality, with zero behaviour change. Markup of M-TELEGRAM and M-MASTER is deferred to Phase 2, where those files are edited anyway (avoids mixing markup with uncommitted behaviour edits).</goal>
+      <step-1 module="M-IPC-PROTO" status="done" verification="V-M-IPC-PROTO">GRACE markup added to src/ipc-protocol.ts.</step-1>
+      <step-2 module="M-LOCK" status="done" verification="V-M-LOCK">GRACE markup added to src/lock.ts (ownership + socket-path).</step-2>
+      <step-3 module="M-GLOBAL-LOCK" status="done" verification="V-M-GLOBAL-LOCK">GRACE markup added to src/global-lock.ts (FIFO serialization).</step-3>
+      <step-4 module="M-TOOLS" status="done" verification="V-M-TOOLS">GRACE markup added to src/tools/index.ts (registry barrel).</step-4>
+      <step-5 module="M-CLIENT" status="done" verification="V-M-CLIENT">GRACE markup added to src/client.ts (ssh-stdio to IPC bridge incl. co-located IpcClient).</step-5>
+      <step-6 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">GRACE markup added to src/index.ts (current dispatch).</step-6>
       <checkpoint>
         <condition-1>npm test (tsx --test) green and npm run typecheck clean — no behaviour change.</condition-1>
         <condition-2>grace lint --path . returns 0 issues; every listed module exists in graph and plan with a V-M-xxx entry.</condition-2>
@@ -242,8 +240,8 @@
 
     <Phase-2 name="ServeMode" status="pending">
       <goal>Add the persistent daemon (serve) by extracting the owner core from master and reusing it without stdio; prove multi-client safety with tests.</goal>
-      <step-1 module="M-MASTER" status="pending" verification="V-M-MASTER">Extract the owner core (connect + socket listen + IPC dispatch + GlobalLock) into a shared function reused by master and serve.</step-1>
-      <step-2 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Fold in the 15s connect timeout and graceful disconnect (currently uncommitted) behind the owner core.</step-2>
+      <step-1 module="M-MASTER" status="pending" verification="V-M-MASTER">Add GRACE markup to src/master.ts, then extract the owner core (connect + socket listen + IPC dispatch + GlobalLock) into a shared function reused by master and serve.</step-1>
+      <step-2 module="M-TELEGRAM" status="pending" verification="V-M-TELEGRAM">Add GRACE markup to src/telegram-client.ts, then fold in the 15s connect timeout and graceful disconnect (currently uncommitted) behind the owner core.</step-2>
       <step-3 module="M-SERVE" status="pending" verification="V-M-SERVE">Implement runServe(): owner core + structured logging + SIGTERM graceful shutdown, no stdio, persistent lifecycle.</step-3>
       <step-4 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Add the serve branch (serve arg / DAEMON=1); keep master/client fallback intact.</step-4>
       <step-5 module="M-ENTRY" status="pending" verification="V-M-ENTRY">Optional: accept `mcp-telegram serve` subcommand for systemd ExecStart.</step-5>
