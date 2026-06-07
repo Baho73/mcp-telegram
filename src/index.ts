@@ -3,16 +3,17 @@
 // FILE: src/index.ts
 // VERSION: 1.0.0
 // START_MODULE_CONTRACT
-//   PURPOSE: Process entrypoint — load env, then select the run mode: serve (daemon), else lock-based master vs client.
-//   SCOPE: Redirect stdout->stderr for MCP safety; dispatch to runServe (serve arg / MCP_TELEGRAM_DAEMON=1), or acquire the ownership lock and run master/client. API credentials are required only on the owner paths (serve/master); client mode runs without them.
-//   DEPENDS: M-LOCK, M-MASTER, M-CLIENT, M-SERVE
+//   PURPOSE: Process entrypoint — load env, then select the run mode: serve (daemon), remote (local resilient client), else lock-based master vs client.
+//   SCOPE: Redirect stdout->stderr for MCP safety; dispatch to runServe (serve arg / MCP_TELEGRAM_DAEMON=1), runRemoteClient (remote arg / MCP_TELEGRAM_REMOTE=1), or acquire the ownership lock and run master/client. API credentials are required only on the owner paths (serve/master); client and remote modes run without them.
+//   DEPENDS: M-LOCK, M-MASTER, M-CLIENT, M-SERVE, M-REMOTE-CLIENT
 //   LINKS: M-DISPATCH
 //   ROLE: SCRIPT
 //   MAP_MODE: NONE
 // END_MODULE_CONTRACT
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.2.0 - Credentials now required only on owner paths (serve/master); client mode runs without TELEGRAM_API_ID/HASH so secrets can stay server-side (Phase 4, escalation-approved).
+//   LAST_CHANGE: v1.3.0 - Phase 6: added the remote branch (remote arg / MCP_TELEGRAM_REMOTE=1) running the local resilient client before lock-based dispatch; no creds required in remote mode. serve/master/client branches untouched.
+//   PRIOR: v1.2.0 - Credentials now required only on owner paths (serve/master); client mode runs without TELEGRAM_API_ID/HASH so secrets can stay server-side (Phase 4, escalation-approved).
 // END_CHANGE_SUMMARY
 
 // Redirect console.log to stderr BEFORE any imports.
@@ -37,7 +38,9 @@ const API_HASH = process.env.TELEGRAM_API_HASH;
 // runs without them — letting secrets stay server-side.
 function requireCreds(): void {
   if (!API_ID || !API_HASH) {
-    console.error("[mcp-telegram] Missing TELEGRAM_API_ID and TELEGRAM_API_HASH (required to own the Telegram connection)");
+    console.error(
+      "[mcp-telegram] Missing TELEGRAM_API_ID and TELEGRAM_API_HASH (required to own the Telegram connection)",
+    );
     console.error("Get your credentials at https://my.telegram.org/apps (API development tools)");
     console.error("Set them in .env or export as environment variables");
     process.exit(1);
@@ -53,6 +56,16 @@ async function main() {
     console.error("[mcp-telegram] Starting in serve (daemon) mode");
     const { runServe } = await import("./serve.js");
     await runServe(API_ID, API_HASH as string, version);
+    return;
+  }
+
+  // Local resilient client mode: `mcp-telegram remote` or MCP_TELEGRAM_REMOTE=1.
+  // Serves the MCP stdio locally and proxies to a remote daemon over an ssh pipe that
+  // reconnects lazily, so the Claude session survives VPN/network blips. No creds needed.
+  if (process.argv[2] === "remote" || process.env.MCP_TELEGRAM_REMOTE === "1") {
+    console.error("[mcp-telegram] Starting in remote (resilient local client) mode");
+    const { runRemoteClient } = await import("./remote-client.js");
+    await runRemoteClient(version);
     return;
   }
 
