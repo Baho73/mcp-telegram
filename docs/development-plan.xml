@@ -339,7 +339,7 @@
       </checkpoint>
     </Phase-4>
 
-    <Phase-5 name="TransportResilience" status="pending">
+    <Phase-5 name="TransportResilience" status="done">
       <goal>Introduce a pluggable IPC transport and make IpcClient survive transport drops with lazy reconnect, without changing on-server client behaviour. Gate: full suite green on Linux, grace lint 0, tsc clean.</goal>
       <step-1 module="M-IPC-TRANSPORT" status="done" verification="V-M-IPC-TRANSPORT">Implemented src/ipc-transport.ts: IpcTransport interface + unixSocketTransport (wraps net.connect / injected fn) + sshPipeTransport (spawn ssh+nc/socat, pipe stdio both ways, kill+reap the child on close). Verified on Linux: 9/9 pass, exit 0; BLOCK_SSH_PIPE marker present.</step-1>
       <step-2 module="M-CLIENT" status="done" verification="V-M-CLIENT">Refactored IpcClient to consume an IpcTransport instead of calling net.connect directly; added lazy reconnect on call() with bounded backoff and a never-exit option; the on-server client path keeps unixSocketTransport with a synchronous write (byte-for-byte semantics). Verified on Linux: ipc-transport + ipc-client + wire-ipc-proxies = 39/39 pass, exit 0.</step-2>
