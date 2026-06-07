@@ -351,11 +351,11 @@
       </checkpoint>
     </Phase-5>
 
-    <Phase-6 name="RemoteEntry" status="pending">
+    <Phase-6 name="RemoteEntry" status="done">
       <goal>Add the local resilient client entry mode and wire it into dispatch, so the laptop runs only the thin MCP shim and the network hop becomes an internal reconnectable transport. Gate: full suite green, grace lint 0, tsc clean, socat verified on the VPS.</goal>
       <step-1 module="M-REMOTE-CLIENT" status="done" verification="V-M-REMOTE-CLIENT">Implemented src/remote-client.ts runRemoteClient(): never-exit IpcClient over sshPipeTransport from MCP_TELEGRAM_SSH / *_REMOTE_SOCKET / *_REMOTE_BRIDGE (default `nc -U`), reusing wireIpcProxies. resolveRemoteConfig extracted + tested (6/6). Verified on Linux; full suite 531/531.</step-1>
       <step-2 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">Added the remote branch (`mcp-telegram remote` arg / MCP_TELEGRAM_REMOTE=1) before lock-based dispatch; serve/master/client branches untouched; no API creds required in remote mode. Smoke: routes to remote mode, exits 1 with SSH_PIPE_UNAVAILABLE when MCP_TELEGRAM_SSH is unset.</step-2>
-      <step-3 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Cutover: switch ~/.claude.json to `node dist/cli.js remote` with MCP_TELEGRAM_SSH set; keep the prior ssh-client command as documented rollback.</step-3>
+      <step-3 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">Cutover (user-approved): ~/.claude.json telegram entry switched to `node D:\dist\cli.js remote` with MCP_TELEGRAM_SSH + MCP_TELEGRAM_REMOTE_SOCKET=/root/.mcp-telegram/daemon.sock; backup at ~/.claude.json.bak-remote, rollback = restore the prior ssh-client command. Takes effect on next Claude Code restart. Live UC-006 connect proven from Windows before cutover (telegram-status = @IvanPonomarev, 168 tools).</step-3>
       <checkpoint>
         <condition-1>remote-client.test.ts: runRemoteClient serves initialize + a tool call over a faked ssh-pipe transport; a simulated transport drop is followed by a successful call without process exit.</condition-1>
         <condition-2>UC-006: pulling the laptop VPN mid-session does not drop the Claude MCP session; the next tool call recovers transparently.</condition-2>
