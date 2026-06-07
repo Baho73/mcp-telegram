@@ -16,15 +16,15 @@
         </annotations>
       </M-IPC-PROTO>
 
-      <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" STATUS="planned">
-        <purpose>Duplex IPC transport abstraction: a local Unix-socket factory and an ssh-pipe factory (spawns `ssh ... socat - UNIX-CONNECT:&lt;sock&gt;`) so IpcClient can reach a daemon on the same host or across SSH.</purpose>
+      <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" STATUS="implemented">
+        <purpose>Duplex IPC transport abstraction: a local Unix-socket factory and an ssh-pipe factory (spawns `ssh ... nc -U &lt;sock&gt;`, socat-compatible) so IpcClient can reach a daemon on the same host or across SSH.</purpose>
         <path>src/ipc-transport.ts</path>
         <depends>none</depends>
         <verification-ref>V-M-IPC-TRANSPORT</verification-ref>
         <annotations>
-          <type-IpcTransport PURPOSE="Duplex stream interface used by IpcClient (write / on-data / on-close / destroy)" />
-          <fn-unixSocketTransport PURPOSE="Transport over a local Unix domain socket" />
-          <fn-sshPipeTransport PURPOSE="Transport over a child ssh+socat process piped to the remote daemon socket; kills the child on close" />
+          <type-IpcTransport PURPOSE="Duplex stream interface used by IpcClient (open / write / onData / onClose / destroy)" />
+          <fn-unixSocketTransport PURPOSE="Transport over a local Unix domain socket (wraps node:net connect / injected fn)" />
+          <fn-sshPipeTransport PURPOSE="Transport over a child ssh+nc/socat process piped to the remote daemon socket; reaps the child on close" />
         </annotations>
       </M-IPC-TRANSPORT>
 

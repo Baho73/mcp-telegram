@@ -35,9 +35,9 @@
       <notes><note-1>Reused unchanged; daemon and client both depend on it.</note-1></notes>
     </M-IPC-PROTO>
 
-    <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" LAYER="0" ORDER="5" STATUS="planned">
+    <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" LAYER="0" ORDER="5" STATUS="implemented">
       <contract>
-        <purpose>Provide a duplex byte-stream transport for IpcClient with two factories: a local Unix-domain-socket transport and an ssh-pipe transport that spawns `ssh ... socat - UNIX-CONNECT:&lt;sock&gt;` and pipes its stdio.</purpose>
+        <purpose>Provide a duplex byte-stream transport for IpcClient with two factories: a local Unix-domain-socket transport and an ssh-pipe transport that spawns `ssh ... &lt;bridgeCommand&gt;` (default `nc -U &lt;sock&gt;`, socat-compatible) and pipes its stdio.</purpose>
         <inputs><param name="unix" type="{ socketPath: string }" /><param name="ssh" type="{ sshArgs: string[], remoteSocket: string }" /></inputs>
         <outputs><param name="transport" type="IpcTransport (write / onData / onClose / destroy)" /></outputs>
         <errors><error code="TRANSPORT_SPAWN_FAILED" /><error code="TRANSPORT_CLOSED" /></errors>
@@ -51,7 +51,7 @@
       <target><source>src/ipc-transport.ts</source><tests>src/__tests__/ipc-transport.test.ts</tests></target>
       <observability><log-prefix>[ipc-transport]</log-prefix><critical-block>BLOCK_SSH_PIPE</critical-block></observability>
       <verification-ref>V-M-IPC-TRANSPORT</verification-ref>
-      <notes><note-1>node:net + node:child_process only; no new external dependency. socat must exist on the VPS (verify; nc -U fallback).</note-1></notes>
+      <notes><note-1>node:net + node:child_process only; no new external dependency. socat is ABSENT on the VPS; `nc -U` (netcat-openbsd, confirmed present) is the default bridge — bridgeCommand is configurable. Implemented + verified (9/9 on Linux).</note-1></notes>
     </M-IPC-TRANSPORT>
 
     <M-LOCK NAME="Lock" TYPE="DATA_LAYER" LAYER="0" ORDER="2" STATUS="implemented">
@@ -341,7 +341,7 @@
 
     <Phase-5 name="TransportResilience" status="pending">
       <goal>Introduce a pluggable IPC transport and make IpcClient survive transport drops with lazy reconnect, without changing on-server client behaviour. Gate: full suite green on Linux, grace lint 0, tsc clean.</goal>
-      <step-1 module="M-IPC-TRANSPORT" status="pending" verification="V-M-IPC-TRANSPORT">Implement src/ipc-transport.ts: IpcTransport interface + unixSocketTransport (wraps the existing net.connect) + sshPipeTransport (spawn ssh+socat, pipe stdio both ways, kill+reap the child on close).</step-1>
+      <step-1 module="M-IPC-TRANSPORT" status="done" verification="V-M-IPC-TRANSPORT">Implemented src/ipc-transport.ts: IpcTransport interface + unixSocketTransport (wraps net.connect / injected fn) + sshPipeTransport (spawn ssh+nc/socat, pipe stdio both ways, kill+reap the child on close). Verified on Linux: 9/9 pass, exit 0; BLOCK_SSH_PIPE marker present.</step-1>
       <step-2 module="M-CLIENT" status="pending" verification="V-M-CLIENT">Refactor IpcClient to consume an IpcTransport instead of calling net.connect directly; add lazy reconnect on call() with bounded backoff and a never-exit flag; the on-server client path keeps unixSocketTransport with identical semantics.</step-2>
       <checkpoint>
         <condition-1>ipc-transport.test.ts: unixSocketTransport round-trips a framed message; sshPipeTransport spawns the configured argv (faked) and forwards bytes both ways; the child is reaped on close (no leak).</condition-1>
