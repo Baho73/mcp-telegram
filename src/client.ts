@@ -1,22 +1,23 @@
 // FILE: src/client.ts
-// VERSION: 1.0.0
+// VERSION: 1.1.0
 // START_MODULE_CONTRACT
 //   PURPOSE: Per-window MCP server on stdio whose tool handlers proxy to the connection owner over the IPC socket (the ssh-stdio to IPC bridge). Hosts the co-located IpcClient.
-//   SCOPE: IpcClient (connect with retries, call, loginFlow, disconnect handling) and runClient (register tool schemas, rewire handlers to IPC, serve stdio).
-//   DEPENDS: M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM
+//   SCOPE: IpcClient (connect over a pluggable transport, call, loginFlow, lazy reconnect, never-exit, destroy) and runClient (register tool schemas, rewire handlers to IPC, serve stdio).
+//   DEPENDS: M-IPC-PROTO, M-LOCK, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM
 //   LINKS: M-CLIENT
 //   ROLE: RUNTIME
 //   MAP_MODE: EXPORTS
 // END_MODULE_CONTRACT
 //
 // START_MODULE_MAP
-//   IpcClient - client-side IPC: connect()/call(tool,args)/loginFlow()/destroy() over the Unix socket
-//   IpcClientOptions - timeouts and injectable connect fn for IpcClient
+//   IpcClient - client-side IPC over a pluggable IpcTransport: connect()/call(tool,args)/loginFlow()/destroy(), lazy reconnect on call, optional never-exit
+//   IpcClientOptions - timeouts, injectable connect fn / transport factory, reconnect tuning for IpcClient
 //   runClient - run a stdio MCP server proxying every tool to the owner via IpcClient
 // END_MODULE_MAP
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
+//   LAST_CHANGE: v1.1.0 - Phase 5: IpcClient now runs over an injectable IpcTransport (default unix-socket, wrapping the prior net.connect path) and gains lazy reconnect on call() with bounded backoff + a never-exit option for the remote client; on-server behaviour unchanged (reconnect off by default).
+//   PRIOR: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
 // END_CHANGE_SUMMARY
 
 import { randomUUID } from "node:crypto";
@@ -30,6 +31,7 @@ import {
   type McpServerInternal,
   parseMessages,
 } from "./ipc-protocol.js";
+import { type IpcTransport, unixSocketTransport } from "./ipc-transport.js";
 import { socketPath } from "./lock.js";
 import { TelegramService } from "./telegram-client.js";
 import { registerTools } from "./tools/index.js";
@@ -38,6 +40,8 @@ const CONNECT_TIMEOUT_MS = 5_000;
 const IPC_CALL_TIMEOUT_MS = 30_000;
 const LOGIN_FLOW_TIMEOUT_MS = 360_000; // 6 min — QR has ~5 min server-side window
 const MAX_RECONNECT_ATTEMPTS = 5;
+const RECONNECT_BASE_DELAY_MS = 200;
+const RECONNECT_MAX_DELAY_MS = 5_000;
 
 type PendingCall = { resolve: (r: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 type PendingLogin = {
@@ -51,91 +55,89 @@ export interface IpcClientOptions {
   connectTimeoutMs?: number;
   callTimeoutMs?: number;
   loginTimeoutMs?: number;
+  /** Legacy/default unix-socket connect fn (used by the default transport). */
   connectFn?: (path: string) => Socket;
+  /** Pluggable transport factory; overrides the default unix-socket transport. */
+  transport?: () => IpcTransport;
+  /** When true, call() lazily reconnects on a dead channel instead of throwing; the socket close no longer implies process exit. */
+  reconnect?: boolean;
+  /** Per-call reconnect attempts before failing with a retryable error. */
+  maxReconnectAttempts?: number;
+  reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
 }
 
-/** Thin IPC proxy: forwards tool calls to the master process over Unix socket */
+/** Thin IPC proxy: forwards tool calls to the connection owner over a pluggable transport. */
 export class IpcClient {
-  private socket: Socket | null = null;
+  private transport: IpcTransport | null = null;
   private pending = new Map<string, PendingCall>();
   private pendingLogins = new Map<string, PendingLogin>();
   private buf = "";
   private connected = false;
   private destroyed = false;
+  private reconnecting: Promise<boolean> | null = null;
   private onDisconnect?: () => void;
   private readonly connectTimeoutMs: number;
   private readonly callTimeoutMs: number;
   private readonly loginTimeoutMs: number;
-  private readonly connectFn: (path: string) => Socket;
+  private readonly reconnectEnabled: boolean;
+  private readonly maxReconnectAttempts: number;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectMaxDelayMs: number;
+  private readonly transportFactory: () => IpcTransport;
 
   constructor(opts: IpcClientOptions = {}) {
     this.connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     this.callTimeoutMs = opts.callTimeoutMs ?? IPC_CALL_TIMEOUT_MS;
     this.loginTimeoutMs = opts.loginTimeoutMs ?? LOGIN_FLOW_TIMEOUT_MS;
-    this.connectFn = opts.connectFn ?? connect;
+    this.reconnectEnabled = opts.reconnect ?? false;
+    this.maxReconnectAttempts = opts.maxReconnectAttempts ?? MAX_RECONNECT_ATTEMPTS;
+    this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? RECONNECT_BASE_DELAY_MS;
+    this.reconnectMaxDelayMs = opts.reconnectMaxDelayMs ?? RECONNECT_MAX_DELAY_MS;
+    const connectFn = opts.connectFn ?? connect;
+    this.transportFactory = opts.transport ?? (() => unixSocketTransport({ socketPath: socketPath(), connectFn }));
   }
 
-  /** Register a callback fired when the peer socket closes unexpectedly.
+  /** Register a callback fired when the channel closes unexpectedly.
    * Call this AFTER a successful connect() so aborted connection attempts don't fire it. */
   setOnDisconnect(cb: () => void): void {
     this.onDisconnect = cb;
   }
 
   async connect(): Promise<boolean> {
-    return new Promise((resolve) => {
-      const sock = socketPath();
-      const s = this.connectFn(sock);
+    if (this.destroyed) return false;
+    const t = this.transportFactory();
 
-      // One-shot connect timeout — cleared immediately on connect (HIGH-3)
-      const connectTimer = setTimeout(() => {
-        s.destroy();
-        resolve(false);
-      }, this.connectTimeoutMs);
-
-      const onConnect = () => {
-        clearTimeout(connectTimer);
-        this.socket = s;
-        this.connected = true;
-        s.removeListener("error", onError);
-
-        s.on("data", (chunk) => {
-          this.buf += chunk.toString("utf-8");
-          const { messages, remaining } = parseMessages(this.buf);
-          this.buf = remaining;
-          for (const msg of messages) this.routeMessage(msg);
-        });
-
-        s.on("close", () => {
-          this.connected = false;
-          for (const [, p] of this.pending) {
-            clearTimeout(p.timer);
-            p.reject(new Error("IPC connection closed"));
-          }
-          this.pending.clear();
-          for (const [, l] of this.pendingLogins) {
-            clearTimeout(l.timer);
-            l.reject(new Error("IPC connection closed"));
-          }
-          this.pendingLogins.clear();
-          if (!this.destroyed) this.onDisconnect?.();
-        });
-
-        // Post-connect errors (EPIPE, ECONNRESET) land here. Silent drop keeps the
-        // process alive for the "close" handler above to clean up pending calls.
-        // Node requires an error listener on sockets — absence crashes the process.
-        s.on("error", () => {});
-
-        resolve(true);
-      };
-
-      const onError = () => {
-        clearTimeout(connectTimer);
-        resolve(false);
-      };
-
-      s.once("connect", onConnect);
-      s.once("error", onError);
+    t.onData((chunk) => {
+      this.buf += chunk;
+      const { messages, remaining } = parseMessages(this.buf);
+      this.buf = remaining;
+      for (const msg of messages) this.routeMessage(msg);
     });
+
+    t.onClose(() => {
+      this.connected = false;
+      this.transport = null;
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.reject(new Error("IPC connection closed"));
+      }
+      this.pending.clear();
+      for (const [, l] of this.pendingLogins) {
+        clearTimeout(l.timer);
+        l.reject(new Error("IPC connection closed"));
+      }
+      this.pendingLogins.clear();
+      if (!this.destroyed) this.onDisconnect?.();
+    });
+
+    this.buf = "";
+    const ok = await t.open(this.connectTimeoutMs);
+    if (ok) {
+      this.transport = t;
+      this.connected = true;
+    }
+    return ok;
   }
 
   private routeMessage(msg: IpcMessage): void {
@@ -168,38 +170,73 @@ export class IpcClient {
     return this.connected;
   }
 
-  async call(tool: string, args: Record<string, unknown>): Promise<unknown> {
-    if (!this.socket || !this.connected) {
-      throw new Error("IPC client not connected");
+  /** Reconnect with single-flight + bounded exponential backoff (only when reconnect is enabled). */
+  private async ensureConnected(): Promise<boolean> {
+    if (this.connected && this.transport) return true;
+    if (this.reconnecting) return this.reconnecting;
+    // START_BLOCK_RECONNECT
+    this.reconnecting = (async () => {
+      for (let attempt = 0; attempt < this.maxReconnectAttempts; attempt++) {
+        if (this.destroyed) return false;
+        if (await this.connect()) {
+          console.error("[mcp-telegram][ensureConnected][BLOCK_RECONNECT] IPC transport reconnected");
+          return true;
+        }
+        const delay = Math.min(this.reconnectMaxDelayMs, this.reconnectBaseDelayMs * 2 ** attempt);
+        await new Promise((r) => setTimeout(r, delay));
+      }
+      return false;
+    })();
+    try {
+      return await this.reconnecting;
+    } finally {
+      this.reconnecting = null;
     }
+    // END_BLOCK_RECONNECT
+  }
+
+  async call(tool: string, args: Record<string, unknown>): Promise<unknown> {
+    // Fast path: when already connected, reach the write WITHOUT awaiting so the outgoing
+    // frame is emitted in the same tick — preserves prior synchronous IpcClient semantics.
+    // Only a dead channel (reconnect enabled) takes the awaited reconnect path.
+    if (!this.connected || !this.transport) {
+      if (this.destroyed || !this.reconnectEnabled) {
+        throw new Error("IPC client not connected");
+      }
+      const ok = await this.ensureConnected();
+      if (!ok || !this.transport) {
+        throw new Error(`IPC reconnect failed: ${tool}`);
+      }
+    }
+    const transport = this.transport;
+    if (!transport) throw new Error("IPC client not connected");
     const id = randomUUID();
-    const socket = this.socket;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`IPC call timeout: ${tool}`));
       }, this.callTimeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      socket.write(encodeMessage({ type: "tool", id, tool, args }));
+      transport.write(encodeMessage({ type: "tool", id, tool, args }));
     });
   }
 
-  /** Request QR login flow from master. `onQr` fires for each QR URL frame (refreshes ~every 10s).
-   * Only one login can run on the master side at a time — a concurrent call gets an immediate
+  /** Request QR login flow from the owner. `onQr` fires for each QR URL frame (refreshes ~every 10s).
+   * Only one login can run on the owner side at a time — a concurrent call gets an immediate
    * `login_done {success:false}` with "Another QR login is already in progress". */
   async loginFlow(onQr: (url: string) => void): Promise<IpcLoginDone> {
-    if (!this.socket || !this.connected) {
+    if (!this.connected || !this.transport) {
       throw new Error("IPC client not connected");
     }
     const id = randomUUID();
-    const socket = this.socket;
+    const transport = this.transport;
     return new Promise<IpcLoginDone>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingLogins.delete(id);
         reject(new Error("Login flow timeout"));
       }, this.loginTimeoutMs);
       this.pendingLogins.set(id, { onQr, resolve, reject, timer });
-      socket.write(encodeMessage({ type: "login_start", id }));
+      transport.write(encodeMessage({ type: "login_start", id }));
     });
   }
 
@@ -215,8 +252,8 @@ export class IpcClient {
       l.reject(new Error("IPC client destroyed"));
     }
     this.pendingLogins.clear();
-    this.socket?.destroy();
-    this.socket = null;
+    this.transport?.destroy();
+    this.transport = null;
     this.connected = false;
   }
 }

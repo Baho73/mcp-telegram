@@ -4,6 +4,43 @@ import type { Socket } from "node:net";
 import { describe, it } from "node:test";
 import { IpcClient } from "../client.js";
 import { encodeMessage, type IpcToolResponse } from "../ipc-protocol.js";
+import type { IpcTransport } from "../ipc-transport.js";
+
+/** Controllable in-memory transport for the pluggable-transport / reconnect tests. */
+class FakeTransport implements IpcTransport {
+  written: string[] = [];
+  destroyed = false;
+  opened = false;
+  openResult = true;
+  private dataCb?: (chunk: string) => void;
+  private closeCb?: () => void;
+
+  onData(cb: (chunk: string) => void) {
+    this.dataCb = cb;
+  }
+  onClose(cb: () => void) {
+    this.closeCb = cb;
+  }
+  async open(): Promise<boolean> {
+    this.opened = true;
+    return this.openResult;
+  }
+  write(data: string) {
+    this.written.push(data);
+  }
+  destroy() {
+    this.destroyed = true;
+  }
+  // test helpers
+  emitData(s: string) {
+    this.dataCb?.(s);
+  }
+  emitClose() {
+    this.closeCb?.();
+  }
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
 
 /** Fake Socket that behaves like net.Socket but is fully controllable */
 class FakeSocket extends EventEmitter {
@@ -307,5 +344,80 @@ describe("IpcClient onDisconnect callback", () => {
     let fired = 0;
     client.setOnDisconnect(() => fired++);
     assert.strictEqual(fired, 0);
+  });
+});
+
+describe("IpcClient over a pluggable transport", () => {
+  it("connects and round-trips a call over an injected transport", async () => {
+    const t = new FakeTransport();
+    const client = new IpcClient({ transport: () => t, callTimeoutMs: 2000 });
+
+    assert.strictEqual(await client.connect(), true);
+    assert.strictEqual(t.opened, true);
+
+    const p = client.call("tool", { x: 1 });
+    const req = JSON.parse(t.written[0]);
+    t.emitData(encodeMessage({ type: "tool_response", id: req.id, result: { ok: true } }));
+    assert.deepStrictEqual(await p, { ok: true });
+  });
+
+  it("with reconnect off, call after a drop throws not connected", async () => {
+    const t = new FakeTransport();
+    const client = new IpcClient({ transport: () => t, callTimeoutMs: 2000 });
+    await client.connect();
+    t.emitClose();
+    await assert.rejects(() => client.call("x", {}), /IPC client not connected/);
+  });
+});
+
+describe("IpcClient never-exit reconnect", () => {
+  it("mid-session drop fails the in-flight call once, then the next call reconnects", async () => {
+    const transports: FakeTransport[] = [];
+    const client = new IpcClient({
+      transport: () => {
+        const t = new FakeTransport();
+        transports.push(t);
+        return t;
+      },
+      reconnect: true,
+      callTimeoutMs: 2000,
+      reconnectBaseDelayMs: 1,
+      reconnectMaxDelayMs: 2,
+    });
+
+    assert.strictEqual(await client.connect(), true);
+    assert.strictEqual(transports.length, 1);
+
+    // In-flight call when the transport drops → rejects once (retryable), no process exit.
+    const inflight = client.call("a", {});
+    transports[0].emitClose();
+    await assert.rejects(inflight, /IPC connection closed/);
+    assert.strictEqual(client.isConnected(), false);
+
+    // Next call lazily reconnects on a fresh transport and succeeds.
+    const p = client.call("b", {});
+    await tick();
+    await tick();
+    assert.strictEqual(transports.length, 2);
+    const req = JSON.parse(transports[1].written[0]);
+    transports[1].emitData(encodeMessage({ type: "tool_response", id: req.id, result: "ok-b" }));
+    assert.strictEqual(await p, "ok-b");
+    assert.strictEqual(client.isConnected(), true);
+  });
+
+  it("gives up after bounded attempts with a retryable error", async () => {
+    const client = new IpcClient({
+      transport: () => {
+        const t = new FakeTransport();
+        t.openResult = false; // every reconnect attempt fails
+        return t;
+      },
+      reconnect: true,
+      maxReconnectAttempts: 3,
+      reconnectBaseDelayMs: 1,
+      reconnectMaxDelayMs: 2,
+    });
+
+    await assert.rejects(() => client.call("x", {}), /IPC reconnect failed: x/);
   });
 });
