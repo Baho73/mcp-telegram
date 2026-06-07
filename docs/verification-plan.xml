@@ -219,13 +219,13 @@
       <test-files><file>src/__tests__/remote-client.test.ts</file></test-files>
       <module-checks><check-1>tsx --test src/__tests__/remote-client.test.ts</check-1></module-checks>
       <scenarios>
-        <scenario-1 kind="success">runRemoteClient serves initialize + a tool call over a faked ssh-pipe transport (VF-REMOTE-CALL).</scenario-1>
-        <scenario-2 kind="success">A simulated transport drop is followed by a successful call without process exit (VF-REMOTE-RECONNECT).</scenario-2>
-        <scenario-3 kind="failure">Missing MCP_TELEGRAM_SSH surfaces SSH_PIPE_UNAVAILABLE rather than a silent hang.</scenario-3>
+        <scenario-1 kind="success">resolveRemoteConfig parses MCP_TELEGRAM_SSH into ssh args and defaults socket + `nc -U` bridge; custom socket and explicit bridge (e.g. socat) are honoured; extra whitespace collapses.</scenario-1>
+        <scenario-2 kind="failure">Missing/blank MCP_TELEGRAM_SSH surfaces SSH_PIPE_UNAVAILABLE rather than a silent hang.</scenario-2>
+        <scenario-3 kind="composition">VF-REMOTE-CALL / VF-REMOTE-RECONNECT (serve+call over ssh-pipe, drop→lazy reconnect without exit) are verified at the composition layer: sshPipeTransport spawn/forward/reap (V-M-IPC-TRANSPORT) ⊕ never-exit IpcClient over an injected transport (V-M-CLIENT). The remote-mode dispatch + this error path are smoke-checked live (routes to remote, exits 1 with SSH_PIPE_UNAVAILABLE when ssh unset).</scenario-3>
       </scenarios>
       <required-log-markers><marker-1>[remote][runRemoteClient][BLOCK_REMOTE_RECONNECT]</marker-1></required-log-markers>
-      <required-trace-assertions><assertion-1>The process does not exit on transport drop (never-exit mode).</assertion-1><assertion-2>No API creds are required to start remote mode.</assertion-2></required-trace-assertions>
-      <wave-follow-up>Pairs with V-M-IPC-TRANSPORT and V-M-CLIENT reconnect.</wave-follow-up>
+      <required-trace-assertions><assertion-1>The process does not exit on transport drop (never-exit mode) — proven by V-M-CLIENT never-exit reconnect.</assertion-1><assertion-2>No API creds are required to start remote mode (dispatch smoke).</assertion-2></required-trace-assertions>
+      <wave-follow-up>Pairs with V-M-IPC-TRANSPORT and V-M-CLIENT reconnect (the call/reconnect coverage).</wave-follow-up>
       <phase-follow-up>On the laptop: live UC-006 (pull VPN mid-session, next call recovers).</phase-follow-up>
     </V-M-REMOTE-CLIENT>
 

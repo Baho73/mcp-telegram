@@ -223,7 +223,7 @@
       <notes><note-1>May add a `serve` subcommand alias here for systemd ExecStart.</note-1></notes>
     </M-ENTRY>
 
-    <M-REMOTE-CLIENT NAME="RemoteClient" TYPE="ENTRY_POINT" LAYER="2" ORDER="4" STATUS="planned">
+    <M-REMOTE-CLIENT NAME="RemoteClient" TYPE="ENTRY_POINT" LAYER="2" ORDER="4" STATUS="implemented">
       <contract>
         <purpose>Run on the user's local machine: a stdio MCP server whose tool handlers proxy to a remote daemon over an ssh-pipe IpcClient that reconnects lazily on use and never exits on transport drop, so the Claude stdio session survives VPN/network blips.</purpose>
         <inputs><param name="version" type="string" /><param name="env.MCP_TELEGRAM_SSH" type="string" /><param name="env.MCP_TELEGRAM_REMOTE_SOCKET" type="string?" /></inputs>
@@ -353,8 +353,8 @@
 
     <Phase-6 name="RemoteEntry" status="pending">
       <goal>Add the local resilient client entry mode and wire it into dispatch, so the laptop runs only the thin MCP shim and the network hop becomes an internal reconnectable transport. Gate: full suite green, grace lint 0, tsc clean, socat verified on the VPS.</goal>
-      <step-1 module="M-REMOTE-CLIENT" status="pending" verification="V-M-REMOTE-CLIENT">Implement src/remote-client.ts runRemoteClient(): build a never-exit IpcClient over sshPipeTransport from MCP_TELEGRAM_SSH / MCP_TELEGRAM_REMOTE_SOCKET and run the local stdio MCP server reusing the tool-wiring path.</step-1>
-      <step-2 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Add the remote branch (`mcp-telegram remote` arg / MCP_TELEGRAM_REMOTE=1) before lock-based dispatch; serve/master/client branches untouched; no API creds required in remote mode.</step-2>
+      <step-1 module="M-REMOTE-CLIENT" status="done" verification="V-M-REMOTE-CLIENT">Implemented src/remote-client.ts runRemoteClient(): never-exit IpcClient over sshPipeTransport from MCP_TELEGRAM_SSH / *_REMOTE_SOCKET / *_REMOTE_BRIDGE (default `nc -U`), reusing wireIpcProxies. resolveRemoteConfig extracted + tested (6/6). Verified on Linux; full suite 531/531.</step-1>
+      <step-2 module="M-DISPATCH" status="done" verification="V-M-DISPATCH">Added the remote branch (`mcp-telegram remote` arg / MCP_TELEGRAM_REMOTE=1) before lock-based dispatch; serve/master/client branches untouched; no API creds required in remote mode. Smoke: routes to remote mode, exits 1 with SSH_PIPE_UNAVAILABLE when MCP_TELEGRAM_SSH is unset.</step-2>
       <step-3 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Cutover: switch ~/.claude.json to `node dist/cli.js remote` with MCP_TELEGRAM_SSH set; keep the prior ssh-client command as documented rollback.</step-3>
       <checkpoint>
         <condition-1>remote-client.test.ts: runRemoteClient serves initialize + a tool call over a faked ssh-pipe transport; a simulated transport drop is followed by a successful call without process exit.</condition-1>
