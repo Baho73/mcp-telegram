@@ -37,6 +37,24 @@
         <trace-sequence>BLOCK_CLOSE must NOT trigger TelegramService.disconnect</trace-sequence>
       </required-signals>
     </VF-DISCONNECT>
+
+    <VF-REMOTE-CALL NAME="LocalResilientCall" USE_CASES="UC-006" DATA_FLOW="DF-REMOTE-CALL" PRIORITY="high">
+      <scenario>A local remote-client serves initialize and a tool call over an ssh-pipe transport to the VPS daemon.</scenario>
+      <expected-outcome>The tool returns the daemon's response on the originating id; exactly one ssh child exists per live transport.</expected-outcome>
+      <required-signals>
+        <log-marker>[remote][runRemoteClient][BLOCK_REMOTE_RECONNECT]</log-marker>
+        <trace-sequence>BLOCK_SSH_PIPE -&gt; call -&gt; response (local id preserved)</trace-sequence>
+      </required-signals>
+    </VF-REMOTE-CALL>
+
+    <VF-REMOTE-RECONNECT NAME="SurvivesTransportDrop" USE_CASES="UC-006" DATA_FLOW="DF-REMOTE-RECONNECT" PRIORITY="high">
+      <scenario>The ssh pipe drops mid-session; the local process stays up and the next call lazily reconnects.</scenario>
+      <expected-outcome>No process exit on drop; the post-blip call succeeds; an in-flight call fails once with a retryable error; reconnect backoff is bounded; the ssh child is reaped (no leak).</expected-outcome>
+      <required-signals>
+        <log-marker>[remote][reconnect][BLOCK_REMOTE_RECONNECT]</log-marker>
+        <trace-sequence>transport close -&gt; (no exit) -&gt; next call -&gt; BLOCK_SSH_PIPE (reconnect) -&gt; response</trace-sequence>
+      </required-signals>
+    </VF-REMOTE-RECONNECT>
   </CriticalFlows>
 
   <ModuleVerification>
@@ -52,6 +70,20 @@
       <wave-follow-up>Exercised by serve/master IPC tests.</wave-follow-up>
       <phase-follow-up>Covered by full suite.</phase-follow-up>
     </V-M-IPC-PROTO>
+
+    <V-M-IPC-TRANSPORT MODULE="M-IPC-TRANSPORT" PRIORITY="high">
+      <test-files><file>src/__tests__/ipc-transport.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/ipc-transport.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">unixSocketTransport round-trips a framed message against an in-process Unix socket server.</scenario-1>
+        <scenario-2 kind="success">sshPipeTransport spawns the configured argv (faked spawn) and forwards bytes both ways.</scenario-2>
+        <scenario-3 kind="failure">On close/destroy the child process is killed and reaped (no orphan); a spawn failure surfaces TRANSPORT_SPAWN_FAILED.</scenario-3>
+      </scenarios>
+      <required-log-markers><marker-1>[ipc-transport][sshPipeTransport][BLOCK_SSH_PIPE]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>destroy() always terminates the spawned child (no leaked ssh).</assertion-1><assertion-2>The unix path behaves identically to the previous inline net.connect.</assertion-2></required-trace-assertions>
+      <wave-follow-up>Consumed by IpcClient reconnect tests.</wave-follow-up>
+      <phase-follow-up>Full suite; spawn is faked, no real ssh.</phase-follow-up>
+    </V-M-IPC-TRANSPORT>
 
     <V-M-LOCK MODULE="M-LOCK" PRIORITY="high">
       <test-files><file>src/__tests__/lock.test.ts</file></test-files>
@@ -139,10 +171,12 @@
         <scenario-1 kind="success">Each tool handler is rewired to proxy via IpcClient with identical schema.</scenario-1>
         <scenario-2 kind="success">Co-located IpcClient: connect() reaches a daemon-owned socket; call() matches response to request id.</scenario-2>
         <scenario-3 kind="failure">Backend gone surfaces an error to the window, not a silent hang.</scenario-3>
+        <scenario-4 kind="success">IpcClient runs over an injected IpcTransport; the on-server Unix-socket path is behaviour-identical (regression).</scenario-4>
+        <scenario-5 kind="success">never-exit mode: a mid-session transport close does not exit the process; the next call lazily reconnects with bounded backoff and succeeds; an in-flight call fails once with a retryable error.</scenario-5>
       </scenarios>
       <required-log-markers><marker-1>[mcp-telegram][wireIpcProxies][BLOCK_WIRE_PROXIES]</marker-1></required-log-markers>
-      <required-trace-assertions><assertion-1>Proxy preserves the originating JSON-RPC id space.</assertion-1></required-trace-assertions>
-      <wave-follow-up>Confirms socat is unnecessary.</wave-follow-up>
+      <required-trace-assertions><assertion-1>Proxy preserves the originating JSON-RPC id space.</assertion-1><assertion-2>Reconnect does not duplicate or drop pending ids; backoff is bounded.</assertion-2></required-trace-assertions>
+      <wave-follow-up>Transport injection + reconnect paired with V-M-IPC-TRANSPORT and V-M-REMOTE-CLIENT.</wave-follow-up>
       <phase-follow-up>Full suite.</phase-follow-up>
     </V-M-CLIENT>
 
@@ -172,13 +206,28 @@
       <module-checks><check-1>tsx --test src/__tests__/runclient-integration.test.ts</check-1></module-checks>
       <scenarios>
         <scenario-1 kind="success">serve arg / DAEMON=1 selects runServe; otherwise lock-based master/client dispatch is unchanged.</scenario-1>
-        <scenario-2 kind="failure">Missing API creds fail fast with MISSING_API_CREDS.</scenario-2>
+        <scenario-2 kind="failure">Missing API creds fail fast with MISSING_API_CREDS (owner paths only).</scenario-2>
+        <scenario-3 kind="success">remote arg / MCP_TELEGRAM_REMOTE=1 selects runRemoteClient before lock-based dispatch; no API creds required in remote mode; serve/master/client branches untouched.</scenario-3>
       </scenarios>
       <required-log-markers><marker-1>[mcp-telegram][main][BLOCK_SELECT_MODE]</marker-1></required-log-markers>
-      <required-trace-assertions><assertion-1>master/client branches are byte-for-byte behaviour-preserved.</assertion-1></required-trace-assertions>
+      <required-trace-assertions><assertion-1>master/client branches are byte-for-byte behaviour-preserved.</assertion-1><assertion-2>remote branch is reached without acquiring the local lock.</assertion-2></required-trace-assertions>
       <wave-follow-up>none</wave-follow-up>
       <phase-follow-up>Full suite.</phase-follow-up>
     </V-M-DISPATCH>
+
+    <V-M-REMOTE-CLIENT MODULE="M-REMOTE-CLIENT" PRIORITY="high">
+      <test-files><file>src/__tests__/remote-client.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/remote-client.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">runRemoteClient serves initialize + a tool call over a faked ssh-pipe transport (VF-REMOTE-CALL).</scenario-1>
+        <scenario-2 kind="success">A simulated transport drop is followed by a successful call without process exit (VF-REMOTE-RECONNECT).</scenario-2>
+        <scenario-3 kind="failure">Missing MCP_TELEGRAM_SSH surfaces SSH_PIPE_UNAVAILABLE rather than a silent hang.</scenario-3>
+      </scenarios>
+      <required-log-markers><marker-1>[remote][runRemoteClient][BLOCK_REMOTE_RECONNECT]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>The process does not exit on transport drop (never-exit mode).</assertion-1><assertion-2>No API creds are required to start remote mode.</assertion-2></required-trace-assertions>
+      <wave-follow-up>Pairs with V-M-IPC-TRANSPORT and V-M-CLIENT reconnect.</wave-follow-up>
+      <phase-follow-up>On the laptop: live UC-006 (pull VPN mid-session, next call recovers).</phase-follow-up>
+    </V-M-REMOTE-CLIENT>
 
     <V-M-ENTRY MODULE="M-ENTRY" PRIORITY="low">
       <test-files><file>src/__tests__/manifest.test.ts</file></test-files>
@@ -235,6 +284,38 @@
         <evidence-3>Secrets present only in the server EnvironmentFile, not in ~/.claude.json.</evidence-3>
       </required-evidence>
     </Gate-Phase-3>
+
+    <Gate-Phase-5 PHASE="Phase-5">
+      <goal>Pluggable transport + resilient IpcClient with lazy reconnect; no on-server behaviour change.</goal>
+      <commands>
+        <command-1>tsx --test src/__tests__/ipc-transport.test.ts src/__tests__/ipc-client.test.ts</command-1>
+        <command-2>npm test</command-2>
+        <command-3>npm run typecheck</command-3>
+        <command-4>npm run lint</command-4>
+        <command-5>grace lint --path .</command-5>
+      </commands>
+      <required-evidence>
+        <evidence-1>ipc-transport round-trip + child-reap proven; no leaked ssh child.</evidence-1>
+        <evidence-2>Mid-session transport close does not exit in never-exit mode; the next call reconnects; backoff bounded.</evidence-2>
+        <evidence-3>Existing client/serve/master suites still green (Unix-socket path unchanged).</evidence-3>
+      </required-evidence>
+    </Gate-Phase-5>
+
+    <Gate-Phase-6 PHASE="Phase-6">
+      <goal>Local resilient remote mode wired into dispatch and cut over; the laptop runs only the thin MCP shim.</goal>
+      <commands>
+        <command-1>tsx --test src/__tests__/remote-client.test.ts</command-1>
+        <command-2>npm test</command-2>
+        <command-3>npm run typecheck</command-3>
+        <command-4>grace lint --path .</command-4>
+        <command-5>ssh root@VPS 'command -v socat || command -v nc'</command-5>
+      </commands>
+      <required-evidence>
+        <evidence-1>VF-REMOTE-CALL + VF-REMOTE-RECONNECT pass with a faked transport.</evidence-1>
+        <evidence-2>UC-006 live: pulling the laptop VPN mid-session does not drop the Claude MCP session; the next call recovers.</evidence-2>
+        <evidence-3>socat (or nc -U) present on the VPS; rollback to the prior ssh-client command documented.</evidence-3>
+      </required-evidence>
+    </Gate-Phase-6>
   </PhaseGates>
 
   <FailurePackets>

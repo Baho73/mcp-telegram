@@ -16,6 +16,18 @@
         </annotations>
       </M-IPC-PROTO>
 
+      <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" STATUS="planned">
+        <purpose>Duplex IPC transport abstraction: a local Unix-socket factory and an ssh-pipe factory (spawns `ssh ... socat - UNIX-CONNECT:&lt;sock&gt;`) so IpcClient can reach a daemon on the same host or across SSH.</purpose>
+        <path>src/ipc-transport.ts</path>
+        <depends>none</depends>
+        <verification-ref>V-M-IPC-TRANSPORT</verification-ref>
+        <annotations>
+          <type-IpcTransport PURPOSE="Duplex stream interface used by IpcClient (write / on-data / on-close / destroy)" />
+          <fn-unixSocketTransport PURPOSE="Transport over a local Unix domain socket" />
+          <fn-sshPipeTransport PURPOSE="Transport over a child ssh+socat process piped to the remote daemon socket; kills the child on close" />
+        </annotations>
+      </M-IPC-TRANSPORT>
+
       <M-LOCK NAME="Lock" TYPE="DATA_LAYER" STATUS="implemented">
         <purpose>PID lock arbitrating single connection ownership and resolution of the IPC socket path.</purpose>
         <path>src/lock.ts</path>
@@ -88,13 +100,13 @@
       </M-MASTER>
 
       <M-CLIENT NAME="Client" TYPE="CORE_LOGIC" STATUS="implemented">
-        <purpose>Per-window MCP server on stdio whose tool handlers proxy to the owner over IPC (the ssh-stdio to IPC bridge).</purpose>
+        <purpose>Per-window MCP server on stdio whose tool handlers proxy to the owner over IPC. IpcClient runs over a pluggable transport and reconnects lazily on use.</purpose>
         <path>src/client.ts</path>
-        <depends>M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM</depends>
+        <depends>M-IPC-PROTO, M-LOCK, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM</depends>
         <verification-ref>V-M-CLIENT</verification-ref>
         <annotations>
           <fn-runClient PURPOSE="Run a stdio MCP server proxying tools via IpcClient" />
-          <class-IpcClient PURPOSE="Co-located client-side IPC: connect(), call(tool,args), loginFlow() over the Unix socket" />
+          <class-IpcClient PURPOSE="Client-side IPC over a pluggable IpcTransport: connect(), call(tool,args), loginFlow(); lazy reconnect on call, optional never-exit" />
         </annotations>
       </M-CLIENT>
 
@@ -108,10 +120,20 @@
         </annotations>
       </M-SERVE>
 
+      <M-REMOTE-CLIENT NAME="RemoteClient" TYPE="ENTRY_POINT" STATUS="planned">
+        <purpose>Local resilient MCP client: runs on the user's machine as the stdio MCP server and proxies tool calls to a remote daemon over an ssh-pipe transport, reconnecting lazily on use so the MCP session never drops.</purpose>
+        <path>src/remote-client.ts</path>
+        <depends>M-CLIENT, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM</depends>
+        <verification-ref>V-M-REMOTE-CLIENT</verification-ref>
+        <annotations>
+          <fn-runRemoteClient PURPOSE="Run a local stdio MCP server over a resilient ssh-pipe IpcClient that never exits on disconnect" />
+        </annotations>
+      </M-REMOTE-CLIENT>
+
       <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" STATUS="implemented">
-        <purpose>Process entrypoint: load env and select mode (serve | master | client).</purpose>
+        <purpose>Process entrypoint: load env and select mode (serve | master | client | remote).</purpose>
         <path>src/index.ts</path>
-        <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE</depends>
+        <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE, M-REMOTE-CLIENT</depends>
         <verification-ref>V-M-DISPATCH</verification-ref>
         <annotations>
           <fn-main PURPOSE="Entrypoint dispatch across serve/master/client" />
@@ -145,7 +167,13 @@
       <CrossLink from="M-SERVE" to="M-GLOBAL-LOCK" relation="serializes calls" />
       <CrossLink from="M-SERVE" to="M-IPC-PROTO" relation="frames IPC messages" />
       <CrossLink from="M-CLIENT" to="M-IPC-PROTO" relation="encodes/decodes IPC messages" />
+      <CrossLink from="M-CLIENT" to="M-IPC-TRANSPORT" relation="connects over a pluggable transport" />
       <CrossLink from="M-CLIENT" to="M-LOCK" relation="resolves daemon.sock path" />
+      <CrossLink from="M-DISPATCH" to="M-REMOTE-CLIENT" relation="runs in remote mode" />
+      <CrossLink from="M-REMOTE-CLIENT" to="M-CLIENT" relation="reuses IpcClient + tool wiring" />
+      <CrossLink from="M-REMOTE-CLIENT" to="M-IPC-TRANSPORT" relation="uses the ssh-pipe transport" />
+      <CrossLink from="M-REMOTE-CLIENT" to="M-TOOLS" relation="registers tool schemas" />
+      <CrossLink from="M-REMOTE-CLIENT" to="M-TELEGRAM" relation="constructs dummy service for schema" />
       <CrossLink from="M-CLIENT" to="M-TOOLS" relation="registers tool schemas" />
       <CrossLink from="M-CLIENT" to="M-TELEGRAM" relation="constructs dummy service for schema" />
       <CrossLink from="M-TOOLS" to="M-TELEGRAM" relation="delegates operations" />

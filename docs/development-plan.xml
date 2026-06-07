@@ -5,6 +5,15 @@
     <decision>Approved 2026-06-04: variant "serve mode, no socat". The daemon reuses master.ts internals (TelegramService + IPC server + GlobalLock) minus the StdioServerTransport and stdin coupling.</decision>
     <risk-1>Replacing the stale global mcp-telegram@1.18.0 on the VPS with a build of this fork; session-file compatibility must hold.</risk-1>
     <risk-2>A stray legacy one-shot/master process on the same session file still risks AUTH_KEY_DUPLICATED; the PID lock must keep daemon ownership authoritative.</risk-2>
+
+    <objective-2>Resilient local client (Phase 5-6): move only the thin MCP shim to the user's machine so the Claude stdio link is local and never network-drops; the laptop reaches the VPS daemon over an internal ssh-pipe transport that reconnects lazily on use. Eliminates the remaining failure mode (ssh-stdio transport dying on VPN/ТСПУ blips) without touching the daemon or on-server clients.</objective-2>
+    <non-goal-2-clarified>The original non-goal "No socat bridge" was scoped to the daemon's MULTI-CLIENT design (no socat as the MCP transport, no per-connection MCP Server). Phase 5-6 still uses no socket-MCP transport and no per-connection server; it uses `socat` only as the laptop→daemon STDIO PIPE inside one client's transport. The MCP protocol still rides client.ts/IpcClient, unchanged.</non-goal-2-clarified>
+    <decision-2>Approved 2026-06-05: introduce M-IPC-TRANSPORT (pluggable duplex transport: unix-socket + ssh-pipe) and M-REMOTE-CLIENT (local never-exit stdio client). IpcClient gains lazy reconnect. serve/master/client modes are untouched; remote is an additive dispatch branch.</decision-2>
+    <rationale-deps>No new external dependency: M-IPC-TRANSPORT is built on node:net + node:child_process only. duplicate-check: the graph has no transport abstraction today (IpcClient calls net.connect inline); blast-radius: only IpcClient (M-CLIENT) and M-REMOTE-CLIENT import it. Operational dep: `socat` on the VPS for `UNIX-CONNECT` (verify presence; `nc -U` fallback) — recorded as risk-3.</rationale-deps>
+    <risk-3>The ssh-pipe transport relies on `socat` (or `nc -U`) being present on the VPS to bridge stdio to the daemon's Unix socket; must be verified before cutover.</risk-3>
+    <risk-4>Leaked ssh child processes if the transport does not kill its child on close/reconnect; the transport must reap the child (verified by test).</risk-4>
+    <risk-5>The local→VPS hop crosses the same ТСПУ/VPN path, so blips still happen — but now the process survives them; uncontrolled reconnect must be bounded by backoff to avoid a reconnect storm.</risk-5>
+    <risk-6>A tool call in flight at the moment the pipe drops fails once; it must surface as a retryable error, not a silent hang or a poisoned id space.</risk-6>
   </ArchitectureNotes>
 
   <Modules>
@@ -25,6 +34,25 @@
       <verification-ref>V-M-IPC-PROTO</verification-ref>
       <notes><note-1>Reused unchanged; daemon and client both depend on it.</note-1></notes>
     </M-IPC-PROTO>
+
+    <M-IPC-TRANSPORT NAME="IpcTransport" TYPE="UTILITY" LAYER="0" ORDER="5" STATUS="planned">
+      <contract>
+        <purpose>Provide a duplex byte-stream transport for IpcClient with two factories: a local Unix-domain-socket transport and an ssh-pipe transport that spawns `ssh ... socat - UNIX-CONNECT:&lt;sock&gt;` and pipes its stdio.</purpose>
+        <inputs><param name="unix" type="{ socketPath: string }" /><param name="ssh" type="{ sshArgs: string[], remoteSocket: string }" /></inputs>
+        <outputs><param name="transport" type="IpcTransport (write / onData / onClose / destroy)" /></outputs>
+        <errors><error code="TRANSPORT_SPAWN_FAILED" /><error code="TRANSPORT_CLOSED" /></errors>
+      </contract>
+      <interface>
+        <export-IpcTransport PURPOSE="Duplex transport interface consumed by IpcClient" />
+        <export-unixSocketTransport PURPOSE="Factory: transport over a local Unix domain socket" />
+        <export-sshPipeTransport PURPOSE="Factory: transport over a child ssh+socat process; terminates the child on close" />
+      </interface>
+      <depends>none</depends>
+      <target><source>src/ipc-transport.ts</source><tests>src/__tests__/ipc-transport.test.ts</tests></target>
+      <observability><log-prefix>[ipc-transport]</log-prefix><critical-block>BLOCK_SSH_PIPE</critical-block></observability>
+      <verification-ref>V-M-IPC-TRANSPORT</verification-ref>
+      <notes><note-1>node:net + node:child_process only; no new external dependency. socat must exist on the VPS (verify; nc -U fallback).</note-1></notes>
+    </M-IPC-TRANSPORT>
 
     <M-LOCK NAME="Lock" TYPE="DATA_LAYER" LAYER="0" ORDER="2" STATUS="implemented">
       <contract>
@@ -141,13 +169,13 @@
       </contract>
       <interface>
         <export-runClient PURPOSE="Run a stdio MCP server that proxies tools via IpcClient" />
-        <export-IpcClient PURPOSE="Client-side IPC: connect to daemon.sock with retries, call(tool,args), loginFlow over IPC (co-located in client.ts)" />
+        <export-IpcClient PURPOSE="Client-side IPC over a pluggable IpcTransport: connect with retries, call(tool,args), loginFlow; lazy reconnect on call + optional never-exit (co-located in client.ts)" />
       </interface>
-      <depends>M-IPC-PROTO, M-LOCK, M-TOOLS, M-TELEGRAM</depends>
+      <depends>M-IPC-PROTO, M-LOCK, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM</depends>
       <target><source>src/client.ts</source><tests>src/__tests__/wire-ipc-proxies.test.ts, src/__tests__/ipc-client.test.ts</tests></target>
       <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_WIRE_PROXIES</critical-block></observability>
       <verification-ref>V-M-CLIENT</verification-ref>
-      <notes><note-1>This IS the ssh-stdio to IPC bridge that makes socat unnecessary.</note-1></notes>
+      <notes><note-1>This IS the ssh-stdio to IPC bridge that makes a socket-MCP transport unnecessary.</note-1><note-2>Phase 5 refactors IpcClient onto IpcTransport and adds lazy reconnect + never-exit; the on-server Unix-socket path keeps identical semantics.</note-2></notes>
     </M-CLIENT>
 
     <M-SERVE NAME="Serve" TYPE="CORE_LOGIC" LAYER="2" ORDER="3" STATUS="implemented">
@@ -167,17 +195,17 @@
 
     <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" LAYER="3" ORDER="1" STATUS="implemented">
       <contract>
-        <purpose>Process entrypoint: load env, then choose mode. New: if invoked as serve (arg/env), run the daemon; else keep lock-based master/client dispatch.</purpose>
+        <purpose>Process entrypoint: load env, then choose mode. serve (arg/env) runs the daemon; remote (arg/env) runs the local resilient client; else keep lock-based master/client dispatch.</purpose>
         <inputs><param name="argv" type="string[]" /><param name="env" type="object" /></inputs>
         <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
         <errors><error code="MISSING_API_CREDS" /></errors>
       </contract>
-      <interface><export-main PURPOSE="Entrypoint dispatch (serve | master | client)" /></interface>
-      <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE</depends>
+      <interface><export-main PURPOSE="Entrypoint dispatch (serve | remote | master | client)" /></interface>
+      <depends>M-LOCK, M-MASTER, M-CLIENT, M-SERVE, M-REMOTE-CLIENT</depends>
       <target><source>src/index.ts</source><tests>src/__tests__/runclient-integration.test.ts</tests></target>
       <observability><log-prefix>[mcp-telegram]</log-prefix><critical-block>BLOCK_SELECT_MODE</critical-block></observability>
       <verification-ref>V-M-DISPATCH</verification-ref>
-      <notes><note-1>Phase 2 adds the serve branch; master/client branches stay untouched for fallback.</note-1></notes>
+      <notes><note-1>Phase 2 adds the serve branch; master/client branches stay untouched for fallback.</note-1><note-2>Phase 6 adds the remote branch (`remote` arg / MCP_TELEGRAM_REMOTE=1) before lock-based dispatch; no API creds required in remote mode.</note-2></notes>
     </M-DISPATCH>
 
     <M-ENTRY NAME="Cli" TYPE="ENTRY_POINT" LAYER="3" ORDER="2" STATUS="implemented">
@@ -194,6 +222,21 @@
       <verification-ref>V-M-ENTRY</verification-ref>
       <notes><note-1>May add a `serve` subcommand alias here for systemd ExecStart.</note-1></notes>
     </M-ENTRY>
+
+    <M-REMOTE-CLIENT NAME="RemoteClient" TYPE="ENTRY_POINT" LAYER="2" ORDER="4" STATUS="planned">
+      <contract>
+        <purpose>Run on the user's local machine: a stdio MCP server whose tool handlers proxy to a remote daemon over an ssh-pipe IpcClient that reconnects lazily on use and never exits on transport drop, so the Claude stdio session survives VPN/network blips.</purpose>
+        <inputs><param name="version" type="string" /><param name="env.MCP_TELEGRAM_SSH" type="string" /><param name="env.MCP_TELEGRAM_REMOTE_SOCKET" type="string?" /></inputs>
+        <outputs><param name="void" type="Promise&lt;void&gt;" /></outputs>
+        <errors><error code="SSH_PIPE_UNAVAILABLE" /></errors>
+      </contract>
+      <interface><export-runRemoteClient PURPOSE="Run a local stdio MCP server over a resilient ssh-pipe IpcClient (never exits on disconnect)" /></interface>
+      <depends>M-CLIENT, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM</depends>
+      <target><source>src/remote-client.ts</source><tests>src/__tests__/remote-client.test.ts</tests></target>
+      <observability><log-prefix>[remote]</log-prefix><critical-block>BLOCK_REMOTE_RECONNECT</critical-block></observability>
+      <verification-ref>V-M-REMOTE-CLIENT</verification-ref>
+      <notes><note-1>Reuses runClient's tool-wiring path with a never-exit IpcClient over the ssh-pipe transport; the only local process is the thin MCP shim, so Claude's stdio link never network-drops.</note-1></notes>
+    </M-REMOTE-CLIENT>
   </Modules>
 
   <DataFlow>
@@ -222,6 +265,20 @@
       <step-2>Clients' IpcClient reconnects to the new socket on next call (or Claude respawns ssh).</step-2>
       <evidence>Exactly one [serve][boot][BLOCK_TG_CONNECT] per daemon lifetime; clients recover without manual action.</evidence>
     </DF-RESTART>
+
+    <DF-REMOTE-CALL NAME="LocalClientCallsRemoteDaemon" TRIGGER="Claude on the laptop invokes a telegram tool against the local remote-client">
+      <step-1>runRemoteClient runs a local stdio MCP server; a tool handler calls IpcClient.call(tool, args).</step-1>
+      <step-2>IpcClient writes the IPC tool message into the ssh-pipe transport (child `ssh ... socat - UNIX-CONNECT:&lt;daemon.sock&gt;`), which carries it to the VPS daemon socket.</step-2>
+      <step-3>The daemon dispatches via TelegramService and writes tool_response back through the same pipe; IpcClient resolves the call to its local JSON-RPC id.</step-3>
+      <evidence>Local tool returns connected=true; daemon journal shows the dispatch; exactly one ssh child per live transport.</evidence>
+    </DF-REMOTE-CALL>
+
+    <DF-REMOTE-RECONNECT NAME="TransportDropAndLazyReconnect" TRIGGER="VPN/ТСПУ blip kills the ssh pipe while the MCP session stays open">
+      <step-1>The ssh child exits / pipe emits close; IpcClient marks the transport dead but does NOT exit the process (never-exit mode) and reaps the child.</step-1>
+      <step-2>The local stdio MCP server keeps running; Claude's session is unaffected (no respawn, no AUTH_KEY churn).</step-2>
+      <step-3>On the next tool call, IpcClient lazily re-creates the ssh-pipe transport (bounded backoff) and runs the call; an in-flight call at drop time fails once with a retryable error.</step-3>
+      <evidence>[remote][reconnect][BLOCK_REMOTE_RECONNECT] logged; the call after a blip succeeds without restarting Claude; backoff caps reconnect storms.</evidence>
+    </DF-REMOTE-RECONNECT>
   </DataFlow>
 
   <ImplementationOrder>
@@ -281,6 +338,31 @@
         <on-fail>Roll back the offending step on the afk branch only; journal; continue or defer.</on-fail>
       </checkpoint>
     </Phase-4>
+
+    <Phase-5 name="TransportResilience" status="pending">
+      <goal>Introduce a pluggable IPC transport and make IpcClient survive transport drops with lazy reconnect, without changing on-server client behaviour. Gate: full suite green on Linux, grace lint 0, tsc clean.</goal>
+      <step-1 module="M-IPC-TRANSPORT" status="pending" verification="V-M-IPC-TRANSPORT">Implement src/ipc-transport.ts: IpcTransport interface + unixSocketTransport (wraps the existing net.connect) + sshPipeTransport (spawn ssh+socat, pipe stdio both ways, kill+reap the child on close).</step-1>
+      <step-2 module="M-CLIENT" status="pending" verification="V-M-CLIENT">Refactor IpcClient to consume an IpcTransport instead of calling net.connect directly; add lazy reconnect on call() with bounded backoff and a never-exit flag; the on-server client path keeps unixSocketTransport with identical semantics.</step-2>
+      <checkpoint>
+        <condition-1>ipc-transport.test.ts: unixSocketTransport round-trips a framed message; sshPipeTransport spawns the configured argv (faked) and forwards bytes both ways; the child is reaped on close (no leak).</condition-1>
+        <condition-2>ipc-client.test.ts: a mid-session transport close does not exit the process in never-exit mode; the next call reconnects and succeeds; an in-flight call fails once with a retryable error; backoff is bounded.</condition-2>
+        <condition-3>Existing client/serve tests stay green (no behaviour change for the co-located Unix-socket path); npm run typecheck + lint clean; grace lint 0.</condition-3>
+        <on-fail>grace-fix with a failing test reproducing the leaked ssh child or the missed reconnect before any patch.</on-fail>
+      </checkpoint>
+    </Phase-5>
+
+    <Phase-6 name="RemoteEntry" status="pending">
+      <goal>Add the local resilient client entry mode and wire it into dispatch, so the laptop runs only the thin MCP shim and the network hop becomes an internal reconnectable transport. Gate: full suite green, grace lint 0, tsc clean, socat verified on the VPS.</goal>
+      <step-1 module="M-REMOTE-CLIENT" status="pending" verification="V-M-REMOTE-CLIENT">Implement src/remote-client.ts runRemoteClient(): build a never-exit IpcClient over sshPipeTransport from MCP_TELEGRAM_SSH / MCP_TELEGRAM_REMOTE_SOCKET and run the local stdio MCP server reusing the tool-wiring path.</step-1>
+      <step-2 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Add the remote branch (`mcp-telegram remote` arg / MCP_TELEGRAM_REMOTE=1) before lock-based dispatch; serve/master/client branches untouched; no API creds required in remote mode.</step-2>
+      <step-3 module="M-DISPATCH" status="pending" verification="V-M-DISPATCH">Cutover: switch ~/.claude.json to `node dist/cli.js remote` with MCP_TELEGRAM_SSH set; keep the prior ssh-client command as documented rollback.</step-3>
+      <checkpoint>
+        <condition-1>remote-client.test.ts: runRemoteClient serves initialize + a tool call over a faked ssh-pipe transport; a simulated transport drop is followed by a successful call without process exit.</condition-1>
+        <condition-2>UC-006: pulling the laptop VPN mid-session does not drop the Claude MCP session; the next tool call recovers transparently.</condition-2>
+        <condition-3>socat (or nc -U fallback) confirmed present on the VPS for UNIX-CONNECT; npm test green, tsc + lint clean, grace lint 0.</condition-3>
+        <on-fail>Roll back ~/.claude.json to the prior ssh-client command; the daemon and on-server clients are unaffected; investigate via [remote] logs.</on-fail>
+      </checkpoint>
+    </Phase-6>
   </ImplementationOrder>
 
   <ExecutionPolicy>

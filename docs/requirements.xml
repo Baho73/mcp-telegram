@@ -63,6 +63,16 @@
       <Priority>medium</Priority>
       <RelatedFlows>DF-CONNECT, DF-TOOLCALL</RelatedFlows>
     </UC-005>
+
+    <UC-006>
+      <Actor>User</Actor>
+      <Action>Works in a Claude window whose telegram MCP runs as a LOCAL resilient client (remote mode); the laptop's VPN/network blips and the ssh pipe to the VPS daemon drops mid-session.</Action>
+      <Goal>The Claude MCP session does not drop: the local process survives the blip and the next tool call transparently reconnects to the daemon.</Goal>
+      <Preconditions>The daemon is running on the VPS; ~/.claude.json runs `mcp-telegram remote` locally with MCP_TELEGRAM_SSH set; socat (or nc -U) present on the VPS.</Preconditions>
+      <AcceptanceCriteria>After a transport drop, the local MCP server stays up (no respawn, no AUTH_KEY churn); a tool call issued after the blip succeeds via a lazily re-established ssh-pipe transport; an in-flight call at drop time fails once with a retryable error; reconnect attempts are bounded by backoff.</AcceptanceCriteria>
+      <Priority>high</Priority>
+      <RelatedFlows>DF-REMOTE-CALL, DF-REMOTE-RECONNECT</RelatedFlows>
+    </UC-006>
   </UseCases>
 
   <NonGoals>
