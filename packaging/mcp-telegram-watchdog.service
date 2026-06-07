@@ -1,0 +1,7 @@
+[Unit]
+Description=mcp-telegram self-heal watchdog (daemons + awg0 tunnel)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/root/mcp-telegram-watchdog.sh
