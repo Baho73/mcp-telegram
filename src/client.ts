@@ -1,5 +1,5 @@
 // FILE: src/client.ts
-// VERSION: 1.2.0
+// VERSION: 1.3.0
 // START_MODULE_CONTRACT
 //   PURPOSE: Per-window MCP server on stdio whose tool handlers proxy to the connection owner over the IPC socket (the ssh-stdio to IPC bridge). Hosts the co-located IpcClient.
 //   SCOPE: IpcClient (connect over a pluggable transport, call, loginFlow, lazy reconnect, never-exit, destroy) and runClient (register tool schemas, rewire handlers to IPC, serve stdio).
@@ -12,12 +12,14 @@
 // START_MODULE_MAP
 //   IpcClient - client-side IPC over a pluggable IpcTransport: connect()/call(tool,args)/loginFlow()/destroy(), lazy reconnect on call, optional never-exit
 //   IpcClientOptions - timeouts, injectable connect fn / transport factory, reconnect tuning for IpcClient
-//   wireIpcProxies - replace each registered tool handler with an IPC-forwarding proxy (shared by runClient and the remote client)
+//   ToolCall - signature of a tool invocation (tool name + args -> MCP result)
+//   wireIpcProxies - replace each registered tool handler with a forwarding proxy (defaults to ipc.call; the remote client injects the file gateway)
 //   runClient - run a stdio MCP server proxying every tool to the owner via IpcClient
 // END_MODULE_MAP
 //
 // START_CHANGE_SUMMARY
-//   LAST_CHANGE: v1.2.0 - Phase 6: exported wireIpcProxies so the remote client (M-REMOTE-CLIENT) reuses the tool-wiring path; no behaviour change.
+//   LAST_CHANGE: v1.3.0 - wireIpcProxies takes an optional ToolCall so the remote client can wrap calls with the file gateway (M-REMOTE-FILES); default path unchanged.
+//   PRIOR: v1.2.0 - Phase 6: exported wireIpcProxies so the remote client (M-REMOTE-CLIENT) reuses the tool-wiring path; no behaviour change.
 //   PRIOR: v1.1.0 - Phase 5: IpcClient now runs over an injectable IpcTransport (default unix-socket, wrapping the prior net.connect path) and gains lazy reconnect on call() with bounded backoff + a never-exit option for the remote client; on-server behaviour unchanged (reconnect off by default).
 //   PRIOR: v1.0.0 - GRACE markup added (Phase 1 graph adoption); no behaviour change.
 // END_CHANGE_SUMMARY
@@ -260,12 +262,16 @@ export class IpcClient {
   }
 }
 
-export function wireIpcProxies(server: McpServer, ipc: IpcClient): void {
+/** Signature of a tool invocation: forwards a tool name + args and resolves the MCP result. */
+export type ToolCall = (tool: string, args: Record<string, unknown>) => Promise<unknown>;
+
+export function wireIpcProxies(server: McpServer, ipc: IpcClient, call?: ToolCall): void {
   // START_BLOCK_WIRE_PROXIES
+  const forward: ToolCall = call ?? ((tool, args) => ipc.call(tool, args));
   const s = server as unknown as McpServerInternal;
   for (const [name, tool] of Object.entries(s._registeredTools)) {
     Object.assign(tool, {
-      handler: (args: Record<string, unknown>) => ipc.call(name, args),
+      handler: (args: Record<string, unknown>) => forward(name, args),
     });
   }
   // END_BLOCK_WIRE_PROXIES
