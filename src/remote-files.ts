@@ -21,7 +21,9 @@
 //   LAST_CHANGE: v1.0.0 - new module: transparent local<->daemon file transfer for remote mode.
 // END_CHANGE_SUMMARY
 
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { ToolCall } from "./client.js";
@@ -48,6 +50,52 @@ export function safeBase(p: string): string {
     .replace(/^\.+/, "")
     .slice(0, 100);
   return cleaned || "file";
+}
+
+/**
+ * Default SshRunner: one `ssh <args> <remoteCommand>` child per transfer, separate
+ * from the IPC pipe. Resolves only after any local write stream has flushed, so a
+ * downloaded file is never truncated.
+ */
+export function sshRunner(sshArgs: string[], spawnFn: typeof spawn = spawn): SshRunner {
+  return (remoteCommand, io = {}) =>
+    new Promise<void>((resolve, reject) => {
+      // START_BLOCK_SSH_RUNNER
+      const child = spawnFn("ssh", [...sshArgs, remoteCommand], {
+        stdio: [io.stdinPath ? "pipe" : "ignore", io.stdoutPath ? "pipe" : "ignore", "pipe"],
+      }) as ChildProcessWithoutNullStreams;
+
+      const flushed: Array<Promise<void>> = [];
+      let stderr = "";
+
+      child.stderr?.on("data", (c: Buffer) => {
+        stderr += c.toString("utf-8");
+      });
+
+      if (io.stdinPath) createReadStream(io.stdinPath).pipe(child.stdin);
+
+      if (io.stdoutPath) {
+        const ws = createWriteStream(io.stdoutPath);
+        flushed.push(
+          new Promise<void>((res, rej) => {
+            ws.on("finish", res);
+            ws.on("error", rej);
+          }),
+        );
+        child.stdout.pipe(ws);
+      }
+
+      child.on("error", reject);
+      child.on("close", (code) => {
+        Promise.all(flushed)
+          .then(() => {
+            if (code === 0) return resolve();
+            reject(new Error(`ssh exited ${code}: ${stderr.trim()}`));
+          })
+          .catch(reject);
+      });
+      // END_BLOCK_SSH_RUNNER
+    });
 }
 
 function findField(args: Record<string, unknown>, fields: readonly string[]): string | null {

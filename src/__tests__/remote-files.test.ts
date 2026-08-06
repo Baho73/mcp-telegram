@@ -1,9 +1,11 @@
 import assert from "node:assert";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
-import { safeBase, shellQuote, withFileGateway } from "../remote-files.js";
+import { safeBase, shellQuote, sshRunner, withFileGateway } from "../remote-files.js";
 
 /** Records every remote command; simulates `cat > x` / `cat x` against a local map. */
 function fakeRunner(files: Map<string, string> = new Map()) {
@@ -167,5 +169,50 @@ describe("withFileGateway — download", () => {
       /FILE_TRANSFER_FAILED.*\/tmp\/mcp-tg-xfer\/ID\/photo\.jpg/s,
     );
     assert.ok(!commands.some((c) => c.startsWith("rm -rf")), "remote file must survive a failed copy");
+  });
+});
+
+/** Fake spawn: an EventEmitter child with pipe-able stdio. */
+function fakeSpawn(exitCode: number, stdoutPayload = "") {
+  const calls: Array<{ cmd: string; args: string[] }> = [];
+  const spawnFn = ((cmd: string, args: string[]) => {
+    calls.push({ cmd, args });
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+    };
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    setImmediate(() => {
+      child.stdout.end(stdoutPayload);
+      child.stderr.end(exitCode === 0 ? "" : "Permission denied");
+      child.emit("close", exitCode);
+    });
+    return child;
+  }) as never;
+  return { spawnFn, calls };
+}
+
+describe("sshRunner", () => {
+  it("passes ssh args and the remote command through", async () => {
+    const { spawnFn, calls } = fakeSpawn(0);
+    await sshRunner(["-o", "BatchMode=yes", "root@host"], spawnFn)("rm -rf '/tmp/x'");
+    assert.strictEqual(calls[0].cmd, "ssh");
+    assert.deepStrictEqual(calls[0].args, ["-o", "BatchMode=yes", "root@host", "rm -rf '/tmp/x'"]);
+  });
+
+  it("writes the whole stdout to the target file before resolving", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mrf-ssh-"));
+    const out = join(dir, "out.bin");
+    const { spawnFn } = fakeSpawn(0, "payload-bytes");
+    await sshRunner(["root@host"], spawnFn)("cat '/tmp/x'", { stdoutPath: out });
+    assert.strictEqual(await readFile(out, "utf-8"), "payload-bytes");
+  });
+
+  it("rejects with ssh stderr on a non-zero exit", async () => {
+    const { spawnFn } = fakeSpawn(255);
+    await assert.rejects(() => sshRunner(["root@host"], spawnFn)("true"), /ssh exited 255.*Permission denied/s);
   });
 });

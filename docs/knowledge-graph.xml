@@ -124,7 +124,7 @@
       <M-REMOTE-CLIENT NAME="RemoteClient" TYPE="ENTRY_POINT" STATUS="implemented">
         <purpose>Local resilient MCP client: runs on the user's machine as the stdio MCP server and proxies tool calls to a remote daemon over an ssh-pipe transport, reconnecting lazily on use so the MCP session never drops.</purpose>
         <path>src/remote-client.ts</path>
-        <depends>M-CLIENT, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM</depends>
+        <depends>M-CLIENT, M-IPC-TRANSPORT, M-TOOLS, M-TELEGRAM, M-REMOTE-FILES</depends>
         <verification-ref>V-M-REMOTE-CLIENT</verification-ref>
         <annotations>
           <fn-runRemoteClient PURPOSE="Run a local stdio MCP server over a resilient ssh-pipe IpcClient that never exits on disconnect" />
@@ -132,6 +132,19 @@
           <type-RemoteConfig PURPOSE="Resolved ssh args, bridge command and daemon socket path" />
         </annotations>
       </M-REMOTE-CLIENT>
+
+      <M-REMOTE-FILES NAME="RemoteFiles" TYPE="CORE_LOGIC" STATUS="implemented">
+        <purpose>Transparent file gateway for remote mode: tool path arguments mean paths on the user's machine, bytes travel to and from the daemon host over the same ssh credentials.</purpose>
+        <path>src/remote-files.ts</path>
+        <depends>M-CLIENT</depends>
+        <verification-ref>V-M-REMOTE-FILES</verification-ref>
+        <annotations>
+          <fn-withFileGateway PURPOSE="Wrap a ToolCall so filePath/photoPath upload and downloadPath/savePath download" />
+          <fn-sshRunner PURPOSE="Run one remote command over ssh, streaming a local file in or out" />
+          <fn-shellQuote PURPOSE="Single-quote a path for a remote sh command, escaping embedded quotes" />
+          <fn-safeBase PURPOSE="Reduce any local path to a safe remote basename" />
+        </annotations>
+      </M-REMOTE-FILES>
 
       <M-DISPATCH NAME="Dispatch" TYPE="ENTRY_POINT" STATUS="implemented">
         <purpose>Process entrypoint: load env and select mode (serve | master | client | remote).</purpose>

@@ -229,6 +229,20 @@
       <phase-follow-up>On the laptop: live UC-006 (pull VPN mid-session, next call recovers).</phase-follow-up>
     </V-M-REMOTE-CLIENT>
 
+    <V-M-REMOTE-FILES MODULE="M-REMOTE-FILES" PRIORITY="high">
+      <test-files><file>src/__tests__/remote-files.test.ts</file></test-files>
+      <module-checks><check-1>tsx --test src/__tests__/remote-files.test.ts</check-1></module-checks>
+      <scenarios>
+        <scenario-1 kind="success">filePath/photoPath are staged onto the daemon before the call and the staging dir is removed afterwards; downloadPath/savePath are staged on the daemon, copied back, renamed into place, and the reply text carries the local path.</scenario-1>
+        <scenario-2 kind="failure">A failed upload never reaches the tool. A failed copy-back keeps the remote file and surfaces FILE_TRANSFER_FAILED naming its path, so downloaded media is never lost.</scenario-2>
+        <scenario-3 kind="security">Paths are single-quoted with `'` escaped and basenames reduced to [A-Za-z0-9._-] with leading dots stripped, so a crafted filename cannot break out of the remote command or escape the staging dir.</scenario-3>
+        <scenario-4 kind="success">sshRunner forwards ssh args verbatim, flushes the local write stream before resolving (no truncated downloads), and rejects with ssh stderr on non-zero exit.</scenario-4>
+      </scenarios>
+      <required-log-markers><marker-1>[remote-files][withFileGateway][BLOCK_FILE_GATEWAY]</marker-1></required-log-markers>
+      <required-trace-assertions><assertion-1>Tools without file fields make no ssh calls at all.</assertion-1><assertion-2>runClient (local master/IPC mode) is unaffected — wireIpcProxies without a ToolCall keeps forwarding to ipc.call.</assertion-2></required-trace-assertions>
+      <phase-follow-up>Live smoke on the laptop: download a photo into D:\tmp and send the same file back.</phase-follow-up>
+    </V-M-REMOTE-FILES>
+
     <V-M-ENTRY MODULE="M-ENTRY" PRIORITY="low">
       <test-files><file>src/__tests__/manifest.test.ts</file></test-files>
       <module-checks><check-1>tsx --test src/__tests__/manifest.test.ts</check-1></module-checks>
